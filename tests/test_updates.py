@@ -1,6 +1,8 @@
 import hashlib
 import io
 import json
+import os
+import sys
 import tempfile
 import time
 import unittest
@@ -148,7 +150,12 @@ class UpdatesTest(unittest.TestCase):
         return json.loads((self.data / "started.json").read_text(encoding="utf-8"))
 
     def test_installs_in_separate_process_and_preserves_restart_arguments(self):
-        report = self.run_install(SUCCESSFUL_START)
+        interpreter = Path(sys.executable)
+        if os.name == "nt":
+            interpreter = interpreter.with_name("pythonw.exe")
+            self.assertTrue(interpreter.is_file())
+        with patch("agentrick.updates.sys.executable", str(interpreter)):
+            report = self.run_install(SUCCESSFUL_START)
         self.assertEqual(read_version(self.archive), self.new_version)
         self.assertEqual(report, {"slots": 3, "error": None})
 
