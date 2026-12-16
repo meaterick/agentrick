@@ -16,6 +16,14 @@ py -3 -m tests.desktop_smoke
 
 빌드는 Python 표준 라이브러리로 만든 `dist\Agentrick.pyzw`입니다. 실행할 PC에도 Python과 Tcl/Tk가 필요합니다. 세션, 실행 이력, 그래프와 기본 작업 폴더는 `%LOCALAPPDATA%\agentrick`에 저장합니다. 별도 데이터 폴더를 사용하려면 `--data <폴더>`를 지정합니다.
 
+## 앱 업데이트
+
+창 상단에서 **Updates → Check for updates**를 선택합니다. 최신 정식 버전이 있으면 빌드 파일로 실행 중인 앱에 **Install and restart**가 표시됩니다. 업데이트는 GitHub Releases의 배포 파일 크기, SHA-256 및 패키지 버전을 확인합니다. 재시작에 실패하면 이전 패키지로 되돌립니다. 업데이트 후 일시정지한 로컬 실행은 세션 화면에서 재개할 수 있습니다.
+
+소스에서 `py -3 -m agentrick`로 실행하는 경우에는 **Open release**에서 배포 파일을 받을 수 있습니다. 업데이트 메뉴가 없는 이전 빌드는 [Releases](https://github.com/meaterick/agentrick/releases)에서 새 `Agentrick.pyzw`를 한 번 내려받아 실행합니다. 앱은 **Check for updates**를 누를 때 GitHub에 연결합니다.
+
+버전을 배포하려면 `agentrick/VERSION`의 버전을 올리고, 해당 커밋에 같은 버전의 태그를 푸시합니다. 예를 들어 버전이 `0.1.0`이면 `v0.1.0` 태그를 사용합니다. GitHub Actions가 Windows 검증 통과 후 해당 버전의 `Agentrick.pyzw`를 정식 릴리스로 게시합니다.
+
 ## 세션과 내장 예제
 
 1. 빈 세션의 입력창에서 **Send** 또는 **Ctrl+Enter**를 누릅니다. 긴 프롬프트의 응답을 받는 도중 **Stop**을 눌러 중지할 수 있습니다. 앱을 다시 열면 같은 세션의 로그와 작업 파일을 이어서 사용할 수 있습니다.

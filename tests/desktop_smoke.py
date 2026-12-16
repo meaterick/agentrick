@@ -3,9 +3,12 @@
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 from agentrick.desktop import Desktop
 from agentrick.runtime import Runtime
+from agentrick.updates import Release
+from agentrick.updates_ui import UpdateDialog
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -70,6 +73,16 @@ def resume_flow(directory, session):
         pump(app, lambda: app.runs and app.runs[0]["type"] == "workflow" and app.runs[0]["state"] == "complete")
         pump(app, lambda: "FAIL: expected text was absent" in app.log.get("1.0", "end"))
         assert (Path(directory) / "project" / "failure.txt").exists()
+        release = Release("10.12.0", 10, "0" * 64)
+        with patch("agentrick.updates.check_for_update", return_value=release) as check:
+            dialog = UpdateDialog(app)
+            app.update()
+            check.assert_not_called()
+            dialog.check_button.invoke()
+            pump(app, lambda: dialog.release == release)
+            assert "Version 10.12.0" in dialog.status.cget("text")
+            assert dialog.install_button.cget("text") == "Open release"
+            dialog.close()
     finally:
         app.shutdown()
 
