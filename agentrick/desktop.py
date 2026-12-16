@@ -105,6 +105,7 @@ class Desktop(tk.Tk):
         self.session_rows = []
         self.run_rows = []
         self.workflow_editor = None
+        self.update_process = None
         self.connection_generation = 0
         self.styles()
         self.layout()
@@ -144,7 +145,8 @@ class Desktop(tk.Tk):
         label(header, "Agentrick", INK, SIDE, 17, True).pack(side="left", padx=(0, 25))
         button(header, "Sessions", self.to_sessions).pack(side="left", padx=3)
         button(header, "Workflows", self.to_workflows).pack(side="left", padx=3)
-        button(header, "Profiles", self.show_profiles).pack(side="right", padx=(3, 16))
+        button(header, "Updates", self.show_updates).pack(side="right", padx=(3, 16))
+        button(header, "Profiles", self.show_profiles).pack(side="right", padx=3)
         button(header, "Worker", self.connect).pack(side="right", padx=3)
         self.location = label(header, "●  Local", GREEN, SIDE)
         self.location.pack(side="right", padx=12)
@@ -684,6 +686,11 @@ class Desktop(tk.Tk):
 
         button(select, "Continue", stage, True).pack(anchor="e", padx=16, pady=(0, 15))
         select.grab_set()
+
+    def show_updates(self):
+        from .updates_ui import UpdateDialog
+
+        UpdateDialog(self)
 
     def show_profiles(self):
         rows = []
