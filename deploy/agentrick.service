@@ -1,0 +1,16 @@
+[Unit]
+Description=Agentrick workflow worker
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agentrick
+UMask=0077
+LoadCredential=worker-token:%h/.config/agentrick/worker.token
+ExecStart=/usr/bin/python3 -m agentrick worker serve --data %h/.local/share/agentrick-worker --token-file %d/worker-token --port 8765
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
