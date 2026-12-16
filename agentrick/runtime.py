@@ -294,6 +294,9 @@ class Runtime:
             definition = document["graph"]
             nodes, _, _ = graph.validate(definition)
             inputs = graph.run_inputs(definition, values)
+            for binding in definition["bindings"]:
+                if binding["from"] == "$input" and binding["in"] == "path":
+                    parts(inputs[binding["out"]])
             resources = self.resolve_links(definition, document["links"], required=True)
             resources["$session"] = self.store.get("resources", session["resource"])
             run = self._new_run(session, "workflow", definition["name"], resources, nodes)
@@ -409,6 +412,8 @@ class Runtime:
             step["request"] = desired
         else:
             step["state"] = desired
+            if desired == "cancelled" and run["type"] == "chat":
+                run["state"] = "cancelled"
         return False
 
     def launch(self, run_id):

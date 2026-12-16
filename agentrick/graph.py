@@ -1,6 +1,7 @@
 import json
 import re
 from collections import defaultdict, deque
+from functools import cache
 
 from .files import clean_text, parts
 
@@ -66,6 +67,80 @@ def identifier(value):
     if not isinstance(value, str) or ID.fullmatch(value) is None:
         raise ValueError("IDs may use only letters, numbers, underscores and hyphens")
     return value
+
+
+def check_binding_availability(order, incoming, entry, nodes, children, bindings):
+    # Model each condition as an independent Boolean choice. A non-fallback binding
+    # is valid only when every active route to its target also activates the source.
+    decisions = []
+    unique = {}
+    ranks = {key: rank for rank, key in enumerate(order)}
+
+    def decision(rank, fail, passed):
+        if fail == passed:
+            return fail
+        value = (rank, fail, passed)
+        if value not in unique:
+            if len(decisions) >= 50000:
+                raise ValueError("Branch combinations exceed validation limits")
+            unique[value] = len(decisions) + 2
+            decisions.append(value)
+        return unique[value]
+
+    def rank(value):
+        return decisions[value - 2][0] if value >= 2 else len(order)
+
+    def split(value, at):
+        if rank(value) == at and value >= 2:
+            return decisions[value - 2][1:]
+        return value, value
+
+    @cache
+    def either(left, right):
+        if left == 1 or right == 1:
+            return 1
+        if left == 0 or left == right:
+            return right
+        if right == 0:
+            return left
+        at = min(rank(left), rank(right))
+        lf, lp = split(left, at)
+        rf, rp = split(right, at)
+        return decision(at, either(lf, rf), either(lp, rp))
+
+    @cache
+    def on_branch(value, at, passed):
+        if value <= 1:
+            return decision(at, 0 if passed else value, value if passed else 0)
+        root, fail, succeeds = decisions[value - 2]
+        return decision(root, on_branch(fail, at, passed), on_branch(succeeds, at, passed))
+
+    @cache
+    def implies(left, right):
+        if left == right or left == 0 or right == 1:
+            return True
+        if left == 1 or right == 0:
+            return False
+        at = min(rank(left), rank(right))
+        lf, lp = split(left, at)
+        rf, rp = split(right, at)
+        return implies(lf, rf) and implies(lp, rp)
+
+    active = {entry: 1}
+    for key in order:
+        reachable = int(key == entry)
+        for edge in incoming[key]:
+            source = edge["from"]
+            when = edge["when"]
+            path = active[source] if when == "always" else on_branch(active[source], ranks[source], when == "pass")
+            reachable = either(reachable, path)
+        active[key] = reachable
+
+    for bind in bindings:
+        source, target, port = bind["from"], bind["to"], bind["in"]
+        if source != "$input" and port not in nodes[target]["params"]:
+            if not implies(active[children.get(target, target)], active[source]):
+                raise ValueError(f"{target}.{port}: source may be skipped; provide a literal fallback")
 
 
 def validate(graph):
@@ -202,7 +277,7 @@ def validate(graph):
             raise ValueError(f"{target}.{port}: duplicate or unknown binding")
         if source == "$input":
             output_type = declarations.get(output, {}).get("type")
-        elif source in parents[children.get(target, target)]:
+        elif source == children.get(target) or source in parents[children.get(target, target)]:
             output_type = PORTS[nodes[source]["type"]][1].get(output)
         else:
             raise ValueError(f"{target}.{port}: bind from a predecessor or workflow input")
@@ -215,6 +290,7 @@ def validate(graph):
         missing = PORTS[node["type"]][0].keys() - node["params"].keys() - bound[key]
         if missing:
             raise ValueError(f"{key}: missing {', '.join(sorted(missing))}")
+    check_binding_availability(order, incoming, entry, nodes, children, bindings)
     return nodes, incoming, children
 
 

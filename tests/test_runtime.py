@@ -357,6 +357,20 @@ class GraphTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             graph.decode('{"format": 1, "format": 2}')
 
+    def test_branch_binding_requires_a_value_on_selected_routes(self):
+        definition = graph.example()
+        for edge in definition["edges"]:
+            if edge["from"] == "branch" and edge["when"] == "fail":
+                edge["to"] = "merged"
+        definition["edges"].append({"from": "success", "to": "merged", "when": "always"})
+        definition["nodes"][-1]["id"] = "merged"
+        definition["layout"].pop("failure")
+        definition["bindings"][-1] = {"from": "success", "out": "text", "to": "merged", "in": "text"}
+        with self.assertRaisesRegex(ValueError, "may be skipped"):
+            graph.validate(definition)
+        definition["nodes"][-1]["params"]["text"] = "Fallback"
+        graph.validate(definition)
+
     def test_paid_profile_selection_stays_disabled(self):
         from agentrick.profiles import preferences
 
