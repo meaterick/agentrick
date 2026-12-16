@@ -19,7 +19,14 @@ export function directory(input: string) {
     check(stat.isDirectory() && !stat.isSymbolicLink(), "링크와 정션은 사용할 수 없습니다.")
   }
   const actual = fs.realpathSync.native(resolved)
-  check(path.relative(resolved,actual) === "", "실제 폴더 위치를 확인할 수 없습니다.")
+  if (path.relative(resolved,actual)) {
+    // Windows Temp often contains an 8.3 user name. Match the physical directory
+    // after checking every component for reparse points, then keep the long path.
+    const original = fs.lstatSync(resolved,{bigint:true})
+    const canonical = fs.lstatSync(actual,{bigint:true})
+    check(process.platform === "win32" && original.dev === canonical.dev && original.ino === canonical.ino,
+      "실제 폴더 위치를 확인할 수 없습니다.")
+  }
   return actual
 }
 
@@ -33,8 +40,9 @@ export function overlaps(a: string,b: string) {
 
 // Pin the parent on Linux; on Windows inspect every path component and the opened file's identity.
 function withFile<T>(resource: Folder, name: string, operation: (target: string, stat?: fs.Stats) => T) {
-  const full = path.join(resource.root,relativePath(name))
-  const parent = directory(path.dirname(full))
+  const input = path.join(resource.root,relativePath(name))
+  const parent = directory(path.dirname(input))
+  const full = path.join(parent,path.basename(input))
   let dir: number | undefined
   try {
     let target = full

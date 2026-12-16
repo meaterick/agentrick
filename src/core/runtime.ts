@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs"
+import { mkdirSync, realpathSync } from "node:fs"
 import path from "node:path"
 import type { Action, Folder, Graph, Operations, Preferences, Session, Values, Workflow } from "../shared/model.ts"
 import { example } from "../shared/example.ts"
@@ -22,6 +22,7 @@ export class Runtime implements Operations {
     this.remote = remote
     this.store = new Store(this.data)
     try {
+      this.data = realpathSync.native(this.data)
       this.engine = new Engine(this.store,slots)
       this.store.transaction(()=>{
         if (!this.store.list("resources").length) {
