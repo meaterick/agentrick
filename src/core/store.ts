@@ -20,16 +20,16 @@ export class Store {
   private lease: DatabaseSync
 
   constructor(folder: string) {
-    mkdirSync(folder, {recursive:true,mode:0o700})
-    this.lease = new DatabaseSync(path.join(folder,".agentrick-lock.sqlite3"))
+    mkdirSync(folder, { recursive: true, mode: 0o700 })
+    this.lease = new DatabaseSync(path.join(folder, ".agentrick-lock.sqlite3"))
     try {
       this.lease.exec("BEGIN EXCLUSIVE")
     } catch {
       this.lease.close()
       throw new Error("다른 Agentrick 프로세스에서 이 데이터 폴더를 사용 중입니다.")
     }
-    const location = path.join(folder,"agentrick.sqlite3")
-    const legacy = existsSync(location) && existsSync(path.join(folder,".worker.lock"))
+    const location = path.join(folder, "agentrick.sqlite3")
+    const legacy = existsSync(location) && existsSync(path.join(folder, ".worker.lock"))
     this.db = new DatabaseSync(location)
     try {
       const backup = path.join(folder, "before-typescript.sqlite3")
@@ -65,40 +65,72 @@ export class Store {
   }
 
   put<K extends keyof Records>(kind: K, value: Records[K]) {
-    this.db.prepare(`INSERT INTO records VALUES (?,?,?,?)
-      ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body,updated=excluded.updated`)
-      .run(kind,value.id,JSON.stringify(value),Date.now()/1000)
+    this.db
+      .prepare(
+        `INSERT INTO records VALUES (?,?,?,?)
+      ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body,updated=excluded.updated`,
+      )
+      .run(kind, value.id, JSON.stringify(value), Date.now() / 1000)
   }
   get<K extends keyof Records>(kind: K, id: string): Records[K] {
-    const row = this.db.prepare("SELECT body FROM records WHERE kind=? AND id=?").get(kind,id)
+    const row = this.db.prepare("SELECT body FROM records WHERE kind=? AND id=?").get(kind, id)
     check(row, `${kind} 항목을 찾을 수 없습니다.`)
     return JSON.parse(String(row.body))
   }
   list<K extends keyof Records>(kind: K): Records[K][] {
-    return this.db.prepare("SELECT body FROM records WHERE kind=? ORDER BY updated DESC,rowid DESC")
-      .all(kind).map(row=>JSON.parse(String(row.body)))
+    return this.db
+      .prepare("SELECT body FROM records WHERE kind=? ORDER BY updated DESC,rowid DESC")
+      .all(kind)
+      .map((row) => JSON.parse(String(row.body)))
   }
   runs(session: string): Job[] {
-    return this.db.prepare(`SELECT body FROM records WHERE kind='runs' AND json_extract(body,'$.session')=?
-      ORDER BY updated DESC,rowid DESC`).all(session).map(row=>JSON.parse(String(row.body)))
+    return this.db
+      .prepare(
+        `SELECT body FROM records WHERE kind='runs' AND json_extract(body,'$.session')=?
+      ORDER BY updated DESC,rowid DESC`,
+      )
+      .all(session)
+      .map((row) => JSON.parse(String(row.body)))
+  }
+  lastChat(session: string): Job | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT body FROM records
+      WHERE kind='runs' AND json_extract(body,'$.session')=? AND json_extract(body,'$.type')='chat'
+      ORDER BY updated DESC,rowid DESC LIMIT 1`,
+      )
+      .get(session)
+    return row ? JSON.parse(String(row.body)) : undefined
   }
   interrupted(): Job[] {
-    return this.db.prepare(`SELECT body FROM records WHERE kind='runs' AND
-      json_extract(body,'$.state') IN ('queued','running','pausing','cancelling')`)
-      .all().map(row=>JSON.parse(String(row.body)))
+    return this.db
+      .prepare(
+        `SELECT body FROM records WHERE kind='runs' AND
+      json_extract(body,'$.state') IN ('queued','running','pausing','cancelling')`,
+      )
+      .all()
+      .map((row) => JSON.parse(String(row.body)))
   }
-  append(job: Job,kind: string,body: Entry["body"]) {
-    this.db.prepare("INSERT INTO events(session,run,kind,body,stamp) VALUES (?,?,?,?,?)")
-      .run(job.session,job.id,kind,JSON.stringify(body),Date.now()/1000)
+  append(job: Job, kind: string, body: Entry["body"]) {
+    this.db
+      .prepare("INSERT INTO events(session,run,kind,body,stamp) VALUES (?,?,?,?,?)")
+      .run(job.session, job.id, kind, JSON.stringify(body), Date.now() / 1000)
   }
   events(session: string, after = 0): Entry[] {
-    const rows = this.db.prepare(`SELECT seq,run,kind,body,stamp FROM events
-      WHERE session=? AND seq>? ORDER BY seq LIMIT 500`).all(session,after)
-    return rows.map(row=>({...row, body: JSON.parse(String(row.body))} as Entry))
+    const rows = this.db
+      .prepare(
+        `SELECT seq,run,kind,body,stamp FROM events
+      WHERE session=? AND seq>? ORDER BY seq LIMIT 500`,
+      )
+      .all(session, after)
+    return rows.map((row) => ({ ...row, body: JSON.parse(String(row.body)) }) as Entry)
   }
-  history(session: string,kind: string): Entry["body"][] {
-    return this.db.prepare(`SELECT body FROM events WHERE session=? AND kind=? ORDER BY seq DESC LIMIT 12`)
-      .all(session,kind).reverse().map(row=>JSON.parse(String(row.body)))
+  history(session: string, kind: string): Entry["body"][] {
+    return this.db
+      .prepare(`SELECT body FROM events WHERE session=? AND kind=? ORDER BY seq DESC LIMIT 12`)
+      .all(session, kind)
+      .reverse()
+      .map((row) => JSON.parse(String(row.body)))
   }
   close() {
     this.db.close()

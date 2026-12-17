@@ -1,7 +1,9 @@
 import type { Graph } from "./model.ts"
 
 export const example: Graph = {
-  format: 1, name: "파일 읽기와 테스트", entry: "read",
+  format: 1,
+  name: "파일 읽기와 테스트",
+  entry: "read",
   resources: { project: "write" },
   inputs: { expected: { type: "text", default: "ready" } },
   nodes: [

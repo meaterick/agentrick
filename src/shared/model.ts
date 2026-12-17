@@ -2,16 +2,28 @@ export type Values = Record<string, string | number | boolean>
 export type PortType = "text" | "int" | "bool"
 type Ports = Record<string, PortType>
 export const kinds = ["read", "write", "test", "condition", "parallel", "join", "agent", "save"] as const
-export type Kind = typeof kinds[number]
+export type Kind = (typeof kinds)[number]
 export const ports: Record<Kind, { inputs: Ports; outputs: Ports; label: string }> = {
   read: { inputs: { path: "text" }, outputs: { text: "text" }, label: "파일 읽기" },
-  write: { inputs: { path: "text", text: "text" }, outputs: { path: "text", text: "text" }, label: "파일 쓰기" },
-  test: { inputs: { text: "text", contains: "text" }, outputs: { passed: "bool", summary: "text" }, label: "텍스트 테스트" },
+  write: {
+    inputs: { path: "text", text: "text" },
+    outputs: { path: "text", text: "text" },
+    label: "파일 쓰기",
+  },
+  test: {
+    inputs: { text: "text", contains: "text" },
+    outputs: { passed: "bool", summary: "text" },
+    label: "텍스트 테스트",
+  },
   condition: { inputs: { value: "bool" }, outputs: { passed: "bool" }, label: "조건 분기" },
   parallel: { inputs: {}, outputs: { done: "bool" }, label: "병렬 실행" },
   join: { inputs: {}, outputs: { done: "bool" }, label: "합류" },
   agent: { inputs: { prompt: "text" }, outputs: { text: "text" }, label: "에이전트" },
-  save: { inputs: { path: "text", text: "text" }, outputs: { path: "text", text: "text" }, label: "결과 저장" },
+  save: {
+    inputs: { path: "text", text: "text" },
+    outputs: { path: "text", text: "text" },
+    label: "결과 저장",
+  },
 }
 
 export interface WorkflowNode {
@@ -70,15 +82,22 @@ export interface Overview {
 }
 export const active = new Set(["running", "queued", "pausing", "cancelling"])
 export const actions = [
-  "pause", "resume", "cancel", "pause_node", "resume_node", "cancel_node",
-  "retry", "confirm_retry", "confirm_complete",
+  "pause",
+  "resume",
+  "cancel",
+  "pause_node",
+  "resume_node",
+  "cancel_node",
+  "retry",
+  "confirm_retry",
+  "confirm_complete",
 ] as const
-export type Action = typeof actions[number]
+export type Action = (typeof actions)[number]
 export type Change = { path: string; change: "created" | "modified"; diff: string }
 export type Effect = { resource: string; path: string; outputs: Values | null; change: Change }
 export interface Step {
   state: string
-  attempts: {id: string; state: string}[]
+  attempts: { id: string; state: string }[]
   outputs: Values
   effect: Effect | null
 }
@@ -115,7 +134,12 @@ export interface Operations {
   configure_session: (id: string, resource: string, files: string[], profiles: Preferences) => Session
   send: (session: string, prompt: string) => string
   workflow: (id: string) => Workflow
-  save_workflow: (graph: Graph, links: Workflow["links"], id?: string | null, profiles?: Workflow["node_profiles"]) => Workflow
+  save_workflow: (
+    graph: Graph,
+    links: Workflow["links"],
+    id?: string | null,
+    profiles?: Workflow["node_profiles"],
+  ) => Workflow
   start_workflow: (session: string, id: string, inputs: Values) => string
   control: (id: string, action: Action, node?: string) => string
 }
@@ -132,5 +156,6 @@ export interface DesktopOperations extends Operations {
   install_update: () => void
 }
 export type Call = <K extends keyof DesktopOperations>(
-  operation: K, ...args: Parameters<DesktopOperations[K]>
+  operation: K,
+  ...args: Parameters<DesktopOperations[K]>
 ) => Promise<ReturnType<DesktopOperations[K]>>
