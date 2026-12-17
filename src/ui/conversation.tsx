@@ -1,0 +1,310 @@
+import { useLayoutEffect, useRef, useState } from "react"
+import {
+  ArrowRightLeft,
+  Box,
+  Check,
+  ChevronRight,
+  FileCode2,
+  GitBranch,
+  Pause,
+  Play,
+  RotateCcw,
+  Square,
+  Terminal,
+  X,
+} from "lucide-react"
+import { active, type Action, type Entry, type Run } from "../shared/model.ts"
+import { catalog } from "../shared/profiles.ts"
+import { IconButton, State, stateNames } from "./common.tsx"
+
+type Control = (id: string, action: Action, key?: string) => void
+type Line = { entry: Entry; text: string }
+function lines(events: Entry[]) {
+  const result: Line[] = []
+  const streams = new Map<string, Line>()
+  for (const entry of events) {
+    const { kind, body } = entry
+    if (kind === "stream") {
+      const id = String(body.attempt)
+      const previous = streams.get(id)
+      if (previous) {
+        previous.text += String(body.text)
+        continue
+      }
+      const row = { entry, text: String(body.text) }
+      streams.set(id, row)
+      result.push(row)
+      continue
+    }
+    if (
+      kind === "write_start" ||
+      (kind === "profile" && ["running", "complete"].includes(String(body.state))) ||
+      (kind === "status" && ["running", "queued"].includes(String(body.state))) ||
+      (kind === "result" && body.node === "message") ||
+      (kind === "tool" && body.operation === "chat")
+    )
+      continue
+    result.push({ entry, text: String(body.text ?? "") })
+  }
+  return result
+}
+
+function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
+  const {
+    entry: { kind, body, stamp },
+    text,
+  } = line
+  const profile = catalog[String(body.profile)]?.name || String(body.profile || "")
+  const time = new Date(stamp * 1000).toLocaleTimeString("ko-KR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  })
+  if (kind === "user")
+    return (
+      <div className="user-line">
+        <div>{text}</div>
+      </div>
+    )
+  if (kind === "stream")
+    return (
+      <section className="assistant-line">
+        <header>
+          <img width={24} src="./icon.png" alt="" />
+          <strong>{profile}</strong>
+          <time>{time}</time>
+        </header>
+        <div>{text}</div>
+      </section>
+    )
+  if (kind === "workflow")
+    return (
+      <button className="workflow-line" onClick={inspect}>
+        <GitBranch size={18} />
+        <b>{String(body.name)}</b>
+        <time>{time}</time>
+        <ChevronRight size={15} />
+      </button>
+    )
+  if (kind === "status")
+    return (
+      <button className="status-line" onClick={inspect}>
+        <State value={String(body.state)} />
+        실행 기록
+        <ChevronRight size={14} />
+      </button>
+    )
+  const labels: Record<string, string> = {
+    tool: `${body.node} · ${body.operation}`,
+    profile: `${profile} · ${stateNames[String(body.state)] || body.state}`,
+    profile_skip: `${profile} · 공유 한도 소진으로 건너뜀`,
+    node: `${body.node} · ${body.message || stateNames[String(body.state)] || body.state}`,
+    result: `${body.node} · ${stateNames[String(body.state)] || "완료"}`,
+    handoff: `${profile}에 작업 인계`,
+    file: `${body.path} · ${body.change === "created" ? "새 파일" : "수정"}`,
+    test: String(body.summary),
+  }
+  const Icon =
+    kind === "file" ? FileCode2 : kind === "handoff" ? ArrowRightLeft : kind === "test" ? Terminal : Box
+  return (
+    <details className={"event-line " + kind}>
+      <summary>
+        <Icon size={15} />
+        {labels[kind] ?? kind}
+        <ChevronRight size={13} />
+      </summary>
+      {kind === "file" ? (
+        <pre>
+          {String(body.diff)
+            .split("\n")
+            .map((s, i) => (
+              <div key={i} className={s.startsWith("+") ? "plus" : s.startsWith("-") ? "minus" : ""}>
+                {s || " "}
+              </div>
+            ))}
+        </pre>
+      ) : (
+        <pre>{JSON.stringify(body, null, 2)}</pre>
+      )}
+    </details>
+  )
+}
+
+export function ConversationLog({
+  events,
+  busy,
+  inspect,
+}: {
+  events: Entry[]
+  busy: boolean
+  inspect: (id: string) => void
+}) {
+  const log = useRef<HTMLDivElement>(null)
+  const follow = useRef(true)
+  useLayoutEffect(() => {
+    if (log.current && follow.current) log.current.scrollTop = log.current.scrollHeight
+  }, [events.length, busy])
+  return (
+    <div
+      className="scroll-chat"
+      ref={log}
+      onScroll={({ currentTarget: el }) => {
+        follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64
+      }}
+    >
+      <div className="conversation">
+        {lines(events).map((line) => (
+          <EventLine key={line.entry.seq} line={line} inspect={() => inspect(line.entry.run)} />
+        ))}
+        {busy && (
+          <div className="typing">
+            <i />
+            <i />
+            <i />
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export function RunHistory({
+  runs,
+  selected,
+  onSelect,
+  control,
+  close,
+}: {
+  runs: Run[]
+  selected?: string
+  onSelect: (id: string) => void
+  control: Control
+  close: () => void
+}) {
+  const run = runs.find((r) => r.id === selected) ?? runs[0]
+  const [opened, setOpened] = useState("")
+  return (
+    <aside className="run-pane">
+      <header>
+        <h3>실행 기록</h3>
+        <IconButton title="기록 닫기" icon={X} click={close} />
+      </header>
+      {!run ? (
+        <p>요청을 보내면 실행 결과가 여기에 표시됩니다.</p>
+      ) : (
+        <>
+          <div className="run-list">
+            {runs.map((item) => (
+              <button
+                key={item.id}
+                className={item === run ? "selected" : ""}
+                onClick={() => {
+                  onSelect(item.id)
+                  setOpened("")
+                }}
+              >
+                <span>{item.name}</span>
+                <State value={item.state} />
+              </button>
+            ))}
+          </div>
+          <div className="run-info">
+            <div className="run-controls">
+              {run.state === "running" && (
+                <button onClick={() => control(run.id, "pause")}>
+                  <Pause />
+                  일시정지
+                </button>
+              )}
+              {["paused", "waiting"].includes(run.state) && (
+                <button onClick={() => control(run.id, "resume")}>
+                  <Play />
+                  재개
+                </button>
+              )}
+              {(active.has(run.state) || ["paused", "waiting", "failed"].includes(run.state)) && (
+                <button onClick={() => control(run.id, "cancel")}>
+                  <Square />
+                  중지
+                </button>
+              )}
+            </div>
+            <details>
+              <summary>실행 정보 · {run.id.slice(0, 8)}</summary>
+              <pre>
+                {JSON.stringify(
+                  {
+                    id: run.id,
+                    revision: run.revision,
+                    inputs: run.inputs,
+                    profiles: run.profiles,
+                    node_profiles: run.node_profiles,
+                    resources: run.resources,
+                  },
+                  null,
+                  2,
+                )}
+              </pre>
+            </details>
+            <h4>노드와 시도</h4>
+            {Object.entries(run.steps).map(([key, step]) => {
+              const act = (action: Action) => control(run.id, action, key)
+              return (
+                <div key={key} className="step">
+                  <button onClick={() => setOpened(opened === key ? "" : key)}>
+                    <b>{key}</b>
+                    <State value={step.state} />
+                  </button>
+                  <div className="run-controls">
+                    {["running", "pending"].includes(step.state) && (
+                      <button onClick={() => act("pause_node")}>
+                        <Pause />
+                        정지
+                      </button>
+                    )}
+                    {step.state === "paused" && (
+                      <button onClick={() => act("resume_node")}>
+                        <Play />
+                        재개
+                      </button>
+                    )}
+                    {["running", "pending", "paused", "waiting"].includes(step.state) && (
+                      <button onClick={() => act("cancel_node")}>
+                        <Square />
+                        취소
+                      </button>
+                    )}
+                    {["failed", "waiting"].includes(step.state) && !active.has(run.state) && (
+                      <button onClick={() => act("retry")}>
+                        <RotateCcw />
+                        재시도 준비
+                      </button>
+                    )}
+                  </div>
+                  {step.state === "uncertain" && step.effect && (
+                    <>
+                      <p>{step.effect.path} 파일을 확인하세요.</p>
+                      <pre>{step.effect.change?.diff}</pre>
+                      <div className="run-controls">
+                        {step.effect.outputs && (
+                          <button onClick={() => act("confirm_complete")}>
+                            <Check />
+                            쓰기 완료
+                          </button>
+                        )}
+                        <button onClick={() => act("confirm_retry")}>재시도 준비</button>
+                      </div>
+                    </>
+                  )}
+                  {opened === key && (
+                    <pre>{JSON.stringify({ attempts: step.attempts, outputs: step.outputs }, null, 2)}</pre>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </>
+      )}
+    </aside>
+  )
+}

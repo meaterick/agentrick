@@ -1,0 +1,260 @@
+import { mkdirSync, realpathSync } from "node:fs"
+import path from "node:path"
+import type {
+  Action,
+  Folder,
+  Graph,
+  Operations,
+  Preferences,
+  Session,
+  Values,
+  Workflow,
+} from "../shared/model.ts"
+import { example } from "../shared/example.ts"
+import { inputsFor, validate } from "../shared/graph.ts"
+import { catalog, defaults, verifyProfiles } from "../shared/profiles.ts"
+import { check, clean, redact, relativePath } from "../shared/safety.ts"
+import { directory, overlaps, readFile, writeFile } from "./files.ts"
+import { Engine, type Job, initialStep, publicRun } from "./engine.ts"
+import { Store, uid } from "./store.ts"
+
+export class Runtime implements Operations {
+  readonly store: Store
+  readonly engine: Engine
+  readonly remote: boolean
+  readonly data: string
+  private closed = false
+
+  constructor(folder: string, slots = 2, remote = false) {
+    check(Number.isInteger(slots) && slots >= 1 && slots <= 16, "동시 실행 수는 1~16입니다.")
+    this.data = path.resolve(folder)
+    this.remote = remote
+    this.store = new Store(this.data)
+    try {
+      this.data = realpathSync.native(this.data)
+      this.engine = new Engine(this.store, slots)
+      this.store.transaction(() => {
+        if (!this.store.list("resources").length) {
+          const root = path.join(this.data, "project")
+          mkdirSync(root, { recursive: true })
+          const resource = { id: "demo", name: "예제 프로젝트", root: directory(root), write: true }
+          if (readFile(resource, "sample.txt", true) === null)
+            writeFile(resource, "sample.txt", "Agentrick offline example is ready.\n")
+          this.store.put("resources", resource)
+        }
+        if (!this.store.list("workflows").length) {
+          this.store.put("workflows", {
+            id: "example",
+            revision: uid(),
+            graph: example,
+            links: { project: "demo" },
+          })
+        }
+        if (!this.store.list("sessions").length) this.createSession()
+      })
+    } catch (err) {
+      this.store.close()
+      throw err
+    }
+  }
+  private createSession() {
+    const session = {
+      id: uid(),
+      name: "새 세션",
+      resource: "demo",
+      files: ["sample.txt"],
+      profiles: structuredClone(defaults),
+    }
+    this.store.put("sessions", session)
+    this.store.put("settings", { id: "desktop", session: session.id })
+    return session
+  }
+  new_session() {
+    return this.store.transaction(() => this.createSession())
+  }
+  select_session(id: string) {
+    const session = this.store.get("sessions", id)
+    this.store.put("settings", { id: "desktop", session: id })
+    return session
+  }
+  overview() {
+    return {
+      selected: this.store.get("settings", "desktop").session,
+      sessions: this.store.list("sessions"),
+      catalog,
+      remote: this.remote,
+      workflows: this.store.list("workflows").map(({ id, graph }) => ({ id, name: graph.name })),
+      resources: this.store.list("resources").map(({ id, name, write }) => ({ id, name, write })),
+    }
+  }
+  session(id: string, after = 0) {
+    check(Number.isSafeInteger(after) && after >= 0, "잘못된 대화 위치입니다.")
+    return {
+      session: this.store.get("sessions", id),
+      runs: this.store.runs(id).map(publicRun),
+      events: this.store.events(id, after),
+    }
+  }
+  register(folder: string, name: string, write: boolean) {
+    const root = directory(folder)
+    check(name.trim() && typeof write === "boolean", "폴더 이름과 권한을 확인하세요.")
+    check(
+      !overlaps(root, this.data) && !this.store.list("resources").some((r) => overlaps(r.root, root)),
+      "이미 등록된 폴더 또는 앱 데이터 폴더와 겹칩니다.",
+    )
+    const resource = { id: uid(), name: clean(name.trim()), write }
+    this.store.put("resources", { ...resource, root })
+    return resource
+  }
+  configure_session(id: string, resource: string, files: string[], settings: Preferences) {
+    check(
+      Array.isArray(files) &&
+        files.length <= 16 &&
+        new Set(files.map((file) => relativePath(file).toLowerCase())).size === files.length,
+      "중복 없이 최대 16개의 파일을 선택하세요.",
+    )
+    this.store.get("resources", resource)
+    const session = { ...this.store.get("sessions", id), resource, files, profiles: verifyProfiles(settings) }
+    this.store.put("sessions", session)
+    return session
+  }
+  workflow(id: string) {
+    return this.store.get("workflows", id)
+  }
+  private resolve(graph: Graph, links: Workflow["links"], required: boolean) {
+    check(
+      links &&
+        !Array.isArray(links) &&
+        typeof links === "object" &&
+        Object.keys(links).every((name) => Object.hasOwn(graph.resources, name)),
+      "폴더 별칭을 확인하세요.",
+    )
+    const folders: Record<string, Folder> = {}
+    for (const [alias, access] of Object.entries(graph.resources)) {
+      if (!links[alias]) {
+        check(!required, `${alias}에 승인한 폴더를 연결하세요.`)
+        continue
+      }
+      const resource = this.store.get("resources", links[alias])
+      check(access === "read" || resource.write, `${alias} 폴더는 읽기 전용입니다.`)
+      folders[alias] = { ...resource, write: access === "write" }
+    }
+    return folders
+  }
+  save_workflow(
+    input: Graph,
+    links: Workflow["links"],
+    id?: string | null,
+    overrides: Workflow["node_profiles"] = {},
+  ) {
+    const { graph, byId } = validate(input)
+    if (id != null) this.workflow(id)
+    this.resolve(graph, links, false)
+    check(
+      overrides && typeof overrides === "object" && !Array.isArray(overrides),
+      "노드 프로필을 확인하세요.",
+    )
+    for (const [key, settings] of Object.entries(overrides)) {
+      check(byId[key]?.type === "agent" && !byId[key].profile, "에이전트별 프로필 설정이 잘못되었습니다.")
+      verifyProfiles(settings)
+    }
+    const workflow = { id: id ?? uid(), revision: uid(), graph, links, node_profiles: overrides }
+    this.store.put("workflows", workflow)
+    return workflow
+  }
+  private job(
+    session: Session,
+    type: Job["type"],
+    name: string,
+    keys: string[],
+    resources: Job["resources"],
+  ): Job {
+    return {
+      id: uid(),
+      session: session.id,
+      type,
+      name,
+      state: "queued",
+      files: session.files,
+      profiles: verifyProfiles(session.profiles),
+      resources,
+      steps: Object.fromEntries(keys.map((key) => [key, initialStep()])),
+    }
+  }
+  send(id: string, request: string) {
+    check(
+      typeof request === "string" && request.trim() && request.length <= 16000,
+      "1~16,000자의 요청을 입력하세요.",
+    )
+    const prompt = clean(redact(request.trim()))
+    const session = this.store.get("sessions", id)
+    const resource = this.store.get("resources", session.resource)
+    const job = this.job(session, "chat", prompt.slice(0, 60), ["message"], { session: resource })
+    job.prompt = prompt
+    job.previous = this.store.history(id, "user").map((event) => String(event.text))
+    // Keep the working fallback for follow-ups, but take a fresh snapshot on each turn.
+    const last = this.store.lastChat(id)
+    if (
+      last?.state === "complete" &&
+      last.resources.session?.id === session.resource &&
+      JSON.stringify(last.files) === JSON.stringify(session.files) &&
+      JSON.stringify(last.profiles.order) === JSON.stringify(job.profiles.order)
+    ) {
+      job.steps.message.cursor.groups = last.steps.message?.cursor?.groups
+    }
+    return this.engine.start(job, "user", { text: prompt }, () => {
+      if (["새 세션", "New session"].includes(session.name))
+        session.name = prompt.replace(/\s+/g, " ").slice(0, 42)
+      this.store.put("sessions", session)
+    })
+  }
+  start_workflow(sessionId: string, id: string, values: Values) {
+    const session = this.store.get("sessions", sessionId)
+    const { graph, links, revision, node_profiles } = this.workflow(id)
+    const { byId } = validate(graph)
+    const resources = this.resolve(graph, links, true)
+    resources.$session = this.store.get("resources", session.resource)
+    const inputs = inputsFor(graph, values)
+    const job = this.job(session, "workflow", graph.name, Object.keys(byId), resources)
+    Object.assign(job, { graph, revision, inputs, node_profiles })
+    return this.engine.start(job, "workflow", { name: graph.name, revision, inputs })
+  }
+  control(id: string, action: Action, node?: string) {
+    return this.engine.control(id, action, node)
+  }
+  async close() {
+    if (this.closed) return
+    this.closed = true
+    await this.engine.close()
+    this.store.close()
+  }
+}
+
+// Only the application shell or the worker host may register local resources.
+export function dispatch(runtime: Runtime, method: string, args: unknown[]) {
+  check(Array.isArray(args), "요청 인수 오류")
+  switch (method) {
+    case "overview":
+      return runtime.overview()
+    case "new_session":
+      return runtime.new_session()
+    case "select_session":
+      return runtime.select_session(String(args[0]))
+    case "session":
+      return runtime.session(...(args as Parameters<Operations["session"]>))
+    case "configure_session":
+      return runtime.configure_session(...(args as Parameters<Operations["configure_session"]>))
+    case "workflow":
+      return runtime.workflow(String(args[0]))
+    case "save_workflow":
+      return runtime.save_workflow(...(args as Parameters<Operations["save_workflow"]>))
+    case "send":
+      return runtime.send(...(args as Parameters<Operations["send"]>))
+    case "start_workflow":
+      return runtime.start_workflow(...(args as Parameters<Operations["start_workflow"]>))
+    case "control":
+      return runtime.control(...(args as Parameters<Operations["control"]>))
+    default:
+      throw new Error("허용되지 않은 워커 작업입니다.")
+  }
+}

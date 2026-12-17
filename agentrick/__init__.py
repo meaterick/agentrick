@@ -1,1 +1,0 @@
-"""Agentrick desktop and worker."""
