@@ -1,7 +1,6 @@
+node_modules/
+dist/
+release/
+*.sqlite3*
 __pycache__/
 *.py[cod]
-*.pyz
-/dist/
-/build/
-*.sqlite3*
-*.pyzw
