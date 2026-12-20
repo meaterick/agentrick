@@ -361,6 +361,147 @@ export function buildHandoffPrompt(opts: {
   }
 }
 
+export async function readWorkspaceChanges(cwd: string): Promise<{
+  isGit: boolean
+  branch?: string
+  files: { path: string; status: "added" | "modified" | "deleted"; diff: string }[]
+}> {
+  const { existsSync, readFileSync, statSync } = await import("node:fs")
+  const pathMod = await import("node:path")
+  const { createTwoFilesPatch } = await import("diff")
+  try {
+    const statusRes = await execFileAsync("git", ["status", "--porcelain", "--branch"], {
+      cwd,
+      timeout: 3000,
+      maxBuffer: 65536,
+      windowsHide: true,
+    })
+    const lines = statusRes.stdout.split(/\r?\n/).filter(Boolean)
+    let branch: string | undefined
+    const files: { path: string; status: "added" | "modified" | "deleted"; diff: string }[] = []
+    for (const line of lines) {
+      if (line.startsWith("## ")) {
+        branch = line.slice(3).split("...")[0].trim()
+        continue
+      }
+      if (files.length >= 24) break
+      const code = line.slice(0, 2)
+      let rel = line.slice(3).trim()
+      if (rel.includes(" -> ")) rel = rel.split(" -> ").at(-1)!.trim()
+      rel = rel.replace(/^"|"$/g, "")
+      if (!rel || /(?:^\.env(?:\.|$)|\.(?:pem|key|p12|pfx)$)/i.test(pathMod.basename(rel))) continue
+      const isDeleted = code.includes("D")
+      const isAdded = code === "??" || code.includes("A")
+      const status: "added" | "modified" | "deleted" = isDeleted ? "deleted" : isAdded ? "added" : "modified"
+      let diffText = ""
+      if (code === "??") {
+        try {
+          const full = pathMod.join(cwd, rel)
+          if (existsSync(full) && statSync(full).isFile() && statSync(full).size <= 131072) {
+            const content = redact(readFileSync(full, "utf8"))
+            diffText =
+              createTwoFilesPatch("/dev/null", "b/" + rel, "", content, "", "", { timeout: 200 }) ?? ""
+          }
+        } catch {
+          diffText = ""
+        }
+      } else {
+        const diffRes = await execFileAsync("git", ["diff", "HEAD", "--", rel], {
+          cwd,
+          timeout: 2500,
+          maxBuffer: 65536,
+          windowsHide: true,
+        }).catch(() =>
+          execFileAsync("git", ["diff", "--", rel], {
+            cwd,
+            timeout: 2500,
+            maxBuffer: 65536,
+            windowsHide: true,
+          }).catch(() => null),
+        )
+        diffText = redact(diffRes?.stdout ?? "")
+      }
+      if (diffText.length > 12000) diffText = diffText.slice(0, 12000) + "\n...(truncated)"
+      files.push({ path: rel, status, diff: diffText })
+    }
+    return { isGit: true, branch, files }
+  } catch {
+    return { isGit: false, files: [] }
+  }
+}
+
+export interface WorkspaceSnapshot {
+  files: Map<string, { mtimeMs: number; size: number; content?: string }>
+}
+
+export async function snapshotWorkspaceFiles(cwd: string): Promise<WorkspaceSnapshot> {
+  const { lstatSync, readFileSync } = await import("node:fs")
+  const pathMod = await import("node:path")
+  const { listFiles } = await import("../core/files.ts")
+  const files = new Map<string, { mtimeMs: number; size: number; content?: string }>()
+  try {
+    const rels = listFiles({ id: "snap", name: "snap", root: cwd, write: false }, 200, 4)
+    for (const rel of rels) {
+      try {
+        const full = pathMod.join(cwd, rel)
+        const st = lstatSync(full)
+        if (!st.isFile() || st.size > 131072) continue
+        const content = st.size <= 65536 ? readFileSync(full, "utf8") : undefined
+        files.set(rel, { mtimeMs: st.mtimeMs, size: st.size, content })
+      } catch {
+        // Skip unreadable files.
+      }
+    }
+  } catch {
+    // Skip on invalid folder.
+  }
+  return { files }
+}
+
+export async function diffWorkspaceSnapshots(
+  cwd: string,
+  before: WorkspaceSnapshot,
+): Promise<{ path: string; change: "created" | "modified"; diff: string }[]> {
+  const { lstatSync, readFileSync } = await import("node:fs")
+  const pathMod = await import("node:path")
+  const { createTwoFilesPatch } = await import("diff")
+  const { listFiles } = await import("../core/files.ts")
+  const changes: { path: string; change: "created" | "modified"; diff: string }[] = []
+  try {
+    const rels = listFiles({ id: "snap", name: "snap", root: cwd, write: false }, 200, 4)
+    for (const rel of rels) {
+      if (changes.length >= 12) break
+      try {
+        const full = pathMod.join(cwd, rel)
+        const st = lstatSync(full)
+        if (!st.isFile() || st.size > 131072) continue
+        const prev = before.files.get(rel)
+        if (!prev) {
+          const after = redact(readFileSync(full, "utf8"))
+          let patch =
+            createTwoFilesPatch("/dev/null", "b/" + rel, "", after, "", "", { timeout: 200 }) ?? ""
+          if (patch.length > 12000) patch = patch.slice(0, 12000) + "\n...(truncated)"
+          changes.push({ path: rel, change: "created", diff: patch })
+        } else if (prev.mtimeMs !== st.mtimeMs || prev.size !== st.size) {
+          const after = redact(readFileSync(full, "utf8"))
+          const oldText = prev.content !== undefined ? redact(prev.content) : ""
+          if (prev.content !== undefined && oldText === after) continue
+          let patch =
+            createTwoFilesPatch("a/" + rel, "b/" + rel, oldText, after, "", "", { timeout: 200 }) ?? ""
+          if (patch.length > 12000) patch = patch.slice(0, 12000) + "\n...(truncated)"
+          changes.push({ path: rel, change: "modified", diff: patch })
+        }
+      } catch {
+        // Skip unreadable or binary files.
+      }
+    }
+  } catch {
+    // Ignore snapshot diff errors.
+  }
+  return changes
+}
+
+
 export function formatResetClock(epochSec: number) {
   return new Date(epochSec * 1000).toLocaleString("ko-KR", {
     month: "short",

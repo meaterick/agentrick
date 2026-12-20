@@ -1656,5 +1656,174 @@ test("autopilot autoSync, quickConnect, confirmAllReady, desktop notifications, 
   assert.ok(notifications.some((n) => n.title.includes("자동 전환") && n.body.includes("Gemini")))
 })
 
+test("all 4 AIs work directly in-app with workspace file diffs, read_folder_file, git workspaceChanges, and real-AI workflows", async (t: TestContext) => {
+  const folder = mkdtempSync(path.join(tmpdir(), "agentrick all-in-app "))
+  const repoDir = mkdtempSync(path.join(tmpdir(), "agentrick git-repo "))
+  const app = new Runtime(folder)
+  const { host } = makeHost()
+  const profiles = new CloudProfiles(app, host)
+  const sessionId = app.overview().selected
+  t.after(async () => {
+    await app.close()
+    rmSync(folder, { force: true, recursive: true, maxRetries: 5 })
+    rmSync(repoDir, { force: true, recursive: true, maxRetries: 5 })
+  })
+
+  // Create a real git repository as the registered workspace folder
+  const { execFileSync } = await import("node:child_process")
+  execFileSync("git", ["init", "-b", "main"], { cwd: repoDir })
+  execFileSync("git", ["config", "user.email", "dev@example.com"], { cwd: repoDir })
+  execFileSync("git", ["config", "user.name", "Dev"], { cwd: repoDir })
+  writeFileSync(path.join(repoDir, "app.ts"), "export const answer = 41\n")
+  writeFileSync(path.join(repoDir, ".env"), "SECRET_KEY=sk-live-secret-999\n")
+  execFileSync("git", ["add", "app.ts"], { cwd: repoDir })
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir })
+
+  const repoRes = app.register(repoDir, "내 프로젝트", true)
+  app.configure_session(sessionId, repoRes.id, ["app.ts"], app.overview().sessions[0].profiles)
+
+  // read_folder_file reads normal files with redaction and rejects .env / traversal
+  writeFileSync(path.join(repoDir, "notes.txt"), "hello token=sk-secret-1234567890abcdef")
+  const preview = app.read_folder_file(repoRes.id, "notes.txt")
+  assert.equal(preview.path, "notes.txt")
+  assert.ok(preview.content.includes("hello"))
+  assert.ok(!preview.content.includes("sk-secret-1234567890abcdef"))
+  assert.throws(() => app.read_folder_file(repoRes.id, ".env"))
+  assert.throws(() => app.read_folder_file(repoRes.id, "../outside.txt"))
+
+  const claudeAcc = profiles.add("claude", "Claude Direct", "edge")
+  const geminiAcc = profiles.add("gemini", "Gemini Direct", "edge")
+  const cmdAcc = profiles.add("command", "Command Direct", "edge")
+
+  // Paid Command Code Cloud (direct=false) remains blocked, while direct in-app CLI (direct=true) is allowed!
+  assert.throws(() => profiles.select(sessionId, cmdAcc.id, false))
+  profiles.select(sessionId, cmdAcc.id, true)
+  assert.equal(app.session(sessionId).session.direct, true)
+  assert.equal(app.session(sessionId).session.cloudAccount, cmdAcc.id)
+
+  let claudeQuota = false
+  const calls: Array<{ provider: string; prompt: string; cwd?: string }> = []
+  const router = new ProviderRouter(app, dummyCodex(app, folder), {
+    claude: {
+      inspect: async () => ({ identity: "id_cl", status: { signedIn: true, confirmed: true, reason: "" } }),
+      login: async () => ({ identity: "id_cl", status: { signedIn: true, confirmed: true, reason: "" } }),
+      logout: async () => ({ signedIn: false, confirmed: false, reason: "" }),
+      turn: async (opts) => {
+        calls.push({ provider: "claude", prompt: opts.prompt, cwd: opts.cwd })
+        if (claudeQuota) {
+          throw new Stop("quota", "Claude 한도 소진", Math.floor(Date.now() / 1000) + 600)
+        }
+        // Simulate Claude editing app.ts and creating helper.ts in the real workspace!
+        writeFileSync(path.join(opts.cwd!, "app.ts"), "export const answer = 42\n")
+        writeFileSync(path.join(opts.cwd!, "helper.ts"), "export const ok = true\n")
+        opts.onDelta("Updated `app.ts` and created `helper.ts`.")
+        return { text: "Updated `app.ts` and created `helper.ts`.", sessionId: "cl_s1", identity: "id_cl" }
+      },
+    },
+    gemini: {
+      inspect: async () => ({ identity: "id_gm", status: { signedIn: true, confirmed: true, reason: "" } }),
+      login: async () => ({ identity: "id_gm", status: { signedIn: true, confirmed: true, reason: "" } }),
+      logout: async () => ({ signedIn: false, confirmed: false, reason: "" }),
+      turn: async (opts) => {
+        calls.push({ provider: "gemini", prompt: opts.prompt, cwd: opts.cwd })
+        opts.onDelta("Gemini took over directly in-app.")
+        return { text: "Gemini took over directly in-app.", sessionId: "gm_s1", identity: "id_gm" }
+      },
+    },
+    command: {
+      inspect: async () => ({ identity: "id_cmd", status: { signedIn: true, confirmed: true, reason: "" } }),
+      login: async () => ({ identity: "id_cmd", status: { signedIn: true, confirmed: true, reason: "" } }),
+      logout: async () => ({ signedIn: false, confirmed: false, reason: "" }),
+      turn: async (opts) => {
+        calls.push({ provider: "command", prompt: opts.prompt, cwd: opts.cwd })
+        opts.onDelta("Command Code answered locally.")
+        return { text: "Command Code answered locally.", sessionId: "cmd_s1", identity: "id_cmd" }
+      },
+    },
+  })
+  app.engine.direct = router.direct
+  router.saveFailover({
+    enabled: true,
+    order: [claudeAcc.id, geminiAcc.id, cmdAcc.id],
+    autoResume: true,
+    includeFiles: false,
+  })
+
+  // 1. Pinned Command Code direct in-app run works in real workspace cwd
+  const repoRoot = app.store.get("resources", repoRes.id).root
+  const runCmd = app.send(sessionId, "Check project with Command Code")
+  const resCmd = await waitRun(app, sessionId, runCmd)
+  assert.equal(resCmd.state, "complete")
+  assert.equal(calls.at(-1)?.provider, "command")
+  assert.equal(calls.at(-1)?.cwd, repoRoot)
+
+  // 2. Switch directly to pinned Claude in-app -> modifies files -> emits real chat `file` diff events!
+  profiles.select(sessionId, claudeAcc.id, true)
+  const runClaude = app.send(sessionId, "Fix answer in app.ts")
+  const resClaude = await waitRun(app, sessionId, runClaude)
+  assert.equal(resClaude.state, "complete")
+  assert.equal(calls.at(-1)?.provider, "claude")
+  const fileEvents = app.session(sessionId).events.filter((e) => e.kind === "file" && e.run === runClaude)
+  assert.ok(fileEvents.some((e) => e.body.path === "app.ts" && e.body.change === "modified"))
+  assert.ok(fileEvents.some((e) => e.body.path === "helper.ts" && e.body.change === "created"))
+
+  // 3. workspaceChanges reads live git branch and modified/added files (excluding .env)
+  const changes = await router.workspaceChanges(sessionId)
+  assert.equal(changes.isGit, true)
+  assert.equal(changes.branch, "main")
+  assert.ok(
+    changes.files.some(
+      (f) => f.path === "app.ts" && f.status === "modified" && f.diff.includes("+export const answer = 42"),
+    ),
+  )
+  assert.ok(changes.files.some((f) => f.path === "helper.ts" && f.status === "added"))
+  assert.ok(!changes.files.some((f) => f.path === ".env"))
+
+  // 4. Pinned Claude hits quota -> automatically falls back to linked Gemini in-app!
+  claudeQuota = true
+  const runFallback = app.send(sessionId, "Continue with fallback")
+  const resFallback = await waitRun(app, sessionId, runFallback)
+  assert.equal(resFallback.state, "complete")
+  assert.equal(calls.at(-1)?.provider, "gemini")
+
+  // 5. Workflows with unpinned agent nodes run through real connected AI in AI sessions and save output!
+  profiles.selectAutoSwitch(sessionId, true)
+  const savedWf = app.save_workflow(
+    {
+      name: "실제 AI 분석 워크플로",
+      format: 1,
+      entry: "analyze",
+      layout: { analyze: [0, 0], out: [260, 0] },
+      inputs: { topic: { type: "text", default: "아키텍처" } },
+      resources: { project: "write" },
+      nodes: [
+        {
+          id: "analyze",
+          type: "agent",
+          params: { prompt: "Analyze architecture briefly." },
+        },
+        {
+          id: "out",
+          type: "save",
+          resource: "project",
+          params: { path: "report.txt" },
+        },
+      ],
+      edges: [{ from: "analyze", to: "out", when: "always" }],
+      bindings: [
+        { from: "$input", out: "topic", to: "analyze", in: "prompt" },
+        { from: "analyze", out: "text", to: "out", in: "text" },
+      ],
+    },
+    { project: repoRes.id },
+  )
+  const wfRunId = app.start_workflow(sessionId, savedWf.id, { topic: "Analyze 모듈 구조 briefly." })
+  const wfDone = await waitRun(app, sessionId, wfRunId)
+  assert.equal(wfDone.state, "complete")
+  assert.equal(calls.at(-1)?.provider, "gemini")
+  assert.ok(calls.at(-1)?.prompt.includes("Analyze 모듈 구조 briefly."))
+  assert.equal(app.read_folder_file(repoRes.id, "report.txt").content, "Gemini took over directly in-app.")
+})
+
 
 

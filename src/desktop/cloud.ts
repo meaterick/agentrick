@@ -224,12 +224,19 @@ export class CloudProfiles {
     delete session.direct
     delete session.autoSwitch
     delete session.activeAccount
-    if (direct) {
-      check(id && this.cloudAccount(id).provider === "codex", "직접 연결을 지원하지 않습니다.")
+    if (id === null) {
+      delete session.cloudAccount
+    } else if (direct) {
+      const account = this.get(id)
+      check(
+        ["claude", "codex", "gemini", "command"].includes(account.provider),
+        "직접 연결을 지원하지 않습니다.",
+      )
       session.direct = true
+      session.cloudAccount = account.id
+    } else {
+      session.cloudAccount = this.cloudAccount(id).id
     }
-    if (id === null) delete session.cloudAccount
-    else session.cloudAccount = this.cloudAccount(id).id
     this.local.store.put("sessions", session)
   }
   selectAutoSwitch(sessionId: string, enabled: boolean) {

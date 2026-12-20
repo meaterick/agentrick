@@ -148,6 +148,7 @@ export interface Operations {
   session: (id: string, after?: number) => Conversation
   configure_session: (id: string, resource: string, files: string[], profiles: Preferences) => Session
   list_folder_files: (resourceId: string) => string[]
+  read_folder_file: (resourceId: string, relPath: string) => { path: string; content: string; truncated: boolean }
   set_folder_write: (resourceId: string, write: boolean) => Resource
   delete_folder: (resourceId: string) => boolean
   send: (session: string, prompt: string) => string

@@ -15,7 +15,7 @@ import { example } from "../shared/example.ts"
 import { inputsFor, validate } from "../shared/graph.ts"
 import { catalog, defaults, verifyProfiles } from "../shared/profiles.ts"
 import { check, clean, redact, relativePath } from "../shared/safety.ts"
-import { directory, listFiles, overlaps, readFile, writeFile } from "./files.ts"
+import { directory, listFiles, overlaps, readFile, readFilePreview, writeFile } from "./files.ts"
 import { Engine, type Job, initialStep, publicRun } from "./engine.ts"
 import { Store, uid } from "./store.ts"
 
@@ -190,6 +190,17 @@ export class Runtime implements Operations {
     const folder = this.store.get("resources", resourceId)
     return listFiles(folder)
   }
+  read_folder_file(resourceId: string, relPath: string) {
+    const folder = this.store.get("resources", resourceId)
+    const rel = relativePath(relPath)
+    const safe = readFilePreview(folder, rel)
+    const limit = 48000
+    return {
+      path: rel,
+      content: safe.length > limit ? safe.slice(0, limit) + "\n...(truncated)" : safe,
+      truncated: safe.length > limit,
+    }
+  }
   set_folder_write(resourceId: string, write: boolean) {
     check(typeof write === "boolean", "폴더 권한을 확인하세요.")
     const folder = this.store.get("resources", resourceId)
@@ -319,13 +330,11 @@ export class Runtime implements Operations {
     const resource = this.store.get("resources", session.resource)
     const job = this.job(session, "chat", prompt.slice(0, 60), ["message"], { session: resource })
     job.prompt = prompt
-    if (session.autoSwitch) {
+    if (session.autoSwitch || session.direct) {
       const failover = this.failoverConfig()
-      job.autoSwitch = true
-      job.files = failover.includeFiles ? session.files : []
-      const sessions: NonNullable<Job["steps"]["message"]["cursor"]["sessions"]> = {}
       const pastRuns = this.store.runs(id)
-      // Traverse oldest -> newest so each account keeps its latest native session binding.
+      const sessions: NonNullable<Job["steps"]["message"]["cursor"]["sessions"]> = {}
+      // Traverse oldest -> newest so each account keeps its latest native session binding across switches.
       for (const past of [...pastRuns].reverse()) {
         const pastSessions = past.steps.message?.cursor?.sessions
         if (pastSessions) Object.assign(sessions, structuredClone(pastSessions))
@@ -339,21 +348,27 @@ export class Runtime implements Operations {
       const cursor = job.steps.message.cursor
       if (Object.keys(sessions).length) cursor.sessions = sessions
       cursor.activeAccount =
-        session.activeAccount ?? pastRuns.find((r) => r.autoSwitch && r.activeAccount)?.activeAccount
-    } else if (session.direct) {
-      check(
-        session.cloudAccount && this.store.get("accounts", session.cloudAccount).provider === "codex",
-        "Codex 계정을 확인하세요.",
-      )
-      job.subscription = session.cloudAccount
-      job.profiles = { ...defaults, order: ["codex"] }
-      job.files = []
-      const previous = this.store
-        .runs(id)
-        .find((r) => r.subscription === session.cloudAccount && r.steps.message.cursor.thread)
-      const cursor = job.steps.message.cursor
-      cursor.thread = previous?.steps.message.cursor.thread
-      cursor.identity = previous?.steps.message.cursor.identity
+        session.activeAccount ??
+        pastRuns.find((r) => (r.autoSwitch || r.subscription) && r.activeAccount)?.activeAccount ??
+        pastRuns.find((r) => r.subscription)?.subscription
+      job.files = failover.includeFiles ? session.files : []
+      if (session.autoSwitch) {
+        job.autoSwitch = true
+      } else if (session.direct) {
+        check(session.cloudAccount, "연결된 AI 계정을 선택하세요.")
+        const account = this.store.get("accounts", session.cloudAccount)
+        check(
+          ["claude", "codex", "gemini", "command"].includes(account.provider),
+          "앱 직접 실행을 지원하지 않는 계정입니다.",
+        )
+        job.subscription = account.id
+        job.profiles = { ...defaults, order: [account.provider === "command" ? "deepseek" : account.provider] }
+        const previous = pastRuns.find(
+          (r) => r.subscription === account.id && r.steps.message.cursor.thread,
+        )
+        cursor.thread = previous?.steps.message.cursor.thread ?? sessions[account.id]?.id
+        cursor.identity = previous?.steps.message.cursor.identity ?? sessions[account.id]?.identity
+      }
     }
     job.previous = this.store.history(id, "user").map((event) => String(event.text))
     // Keep the working fallback for follow-ups, but take a fresh snapshot on each turn.
@@ -376,7 +391,10 @@ export class Runtime implements Operations {
   }
   start_workflow(sessionId: string, id: string, values: Values) {
     const session = this.store.get("sessions", sessionId)
-    check(!session.cloudAccount && !session.autoSwitch, "워크플로를 실행하려면 로컬 PC로 전환하세요.")
+    check(
+      !session.cloudAccount || session.direct || session.autoSwitch,
+      "외부 웹 모드에서는 워크플로를 실행할 수 없습니다. 앱 직접 AI 또는 로컬 모드로 전환하세요.",
+    )
     const { graph, links, revision, node_profiles } = this.workflow(id)
     const { byId } = validate(graph)
     const resources = this.resolve(graph, links, true)
@@ -384,6 +402,8 @@ export class Runtime implements Operations {
     const inputs = inputsFor(graph, values)
     const job = this.job(session, "workflow", graph.name, Object.keys(byId), resources)
     Object.assign(job, { graph, revision, inputs, node_profiles })
+    if (session.autoSwitch) job.autoSwitch = true
+    else if (session.direct && session.cloudAccount) job.subscription = session.cloudAccount
     return this.engine.start(job, "workflow", { name: graph.name, revision, inputs })
   }
   control(id: string, action: Action, node?: string) {
@@ -417,6 +437,8 @@ export function dispatch(runtime: Runtime, method: string, args: unknown[]) {
       return runtime.configure_session(...(args as Parameters<Operations["configure_session"]>))
     case "list_folder_files":
       return runtime.list_folder_files(String(args[0]))
+    case "read_folder_file":
+      return runtime.read_folder_file(String(args[0]), String(args[1]))
     case "set_folder_write":
       return runtime.set_folder_write(String(args[0]), args[1] === true)
     case "delete_folder":

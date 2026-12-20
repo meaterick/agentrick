@@ -379,6 +379,15 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
   const unlinkedItems = pool.filter((item) => !config.order.includes(item.accountId))
   const readyCount = linkedItems.filter((item) => item.eligible).length
   const isLinked = current ? config.order.includes(current.id) : false
+  const currentPool = current ? poolById.get(current.id) : undefined
+  const currentReadyDirect = Boolean(
+    current && ((usage?.confirmed && !usage.reason) || currentPool?.eligible),
+  )
+  const currentPendingConfirm = Boolean(
+    current &&
+      ((usage?.signedIn && !usage.reason && !usage.confirmed) ||
+        (currentPool?.signedIn && !currentPool.reason && !currentPool.confirmed)),
+  )
 
   return (
     <Modal title="계정 및 클라우드" wide busy={waiting} onClose={close}>
@@ -512,14 +521,24 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                             활성화
                           </button>
                         ) : readyItem ? (
-                          <button
-                            className="secondary"
-                            disabled={disabled}
-                            onClick={() => quickConnect(prov)}
-                          >
-                            <Plus size={14} />
-                            {isConnecting ? "연결 중…" : "계정 추가 연결"}
-                          </button>
+                          <>
+                            <button
+                              className="primary"
+                              disabled={disabled}
+                              onClick={() => select(readyItem.accountId, true)}
+                            >
+                              앱에서 사용
+                            </button>
+                            <button
+                              className="secondary"
+                              disabled={disabled}
+                              title="같은 서비스의 다른 계정 추가"
+                              onClick={() => quickConnect(prov)}
+                            >
+                              <Plus size={14} />
+                              {isConnecting ? "연결 중…" : "추가"}
+                            </button>
+                          </>
                         ) : (
                           <button
                             className="primary"
@@ -630,6 +649,17 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                         )}
                         {item.reason && !inCooldown && <p className="pool-reason">{item.reason}</p>}
                         <div className="pool-card-actions">
+                          {item.eligible && (
+                            <button
+                              className="secondary"
+                              disabled={disabled}
+                              onClick={() => select(item.accountId, true)}
+                            >
+                              {session.direct && session.cloudAccount === item.accountId
+                                ? "직접 사용 중"
+                                : "이 AI만 바로 사용"}
+                            </button>
+                          )}
                           {item.signedIn && !item.reason && !item.confirmed && (
                             <button
                               className="secondary"
@@ -1091,13 +1121,13 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
               )}
               {(provider === "claude" || provider === "gemini" || provider === "command") && (
                 <div className="codex-subscription">
-                  <h4>앱에서 자동 전환 연동 (공식 로컬 CLI)</h4>
+                  <h4>앱에서 직접 대화 및 자동 전환 연동 (공식 로컬 CLI)</h4>
                   <p>
                     {provider === "claude"
-                      ? "PC에 설치된 공식 Claude Code CLI(claude)의 도구·MCP·Skills·Remote Control을 그대로 사용합니다. Agentrick은 토큰을 읽거나 저장하지 않습니다."
+                      ? "PC의 공식 Claude Code CLI(claude)를 연결하면 채팅·파일 편집·도구·MCP·Skills가 모두 Agentrick 안에서 실행됩니다. Agentrick은 토큰을 읽거나 저장하지 않습니다."
                       : provider === "gemini"
-                        ? "PC에 설치된 공식 Antigravity CLI(agy) 또는 Gemini CLI(gemini)를 자동 전환 풀에 연동합니다. CLI가 없으면 아래 공식 클라우드 창으로 문맥 인계를 사용할 수 있습니다."
-                        : "PC에 설치된 공식 Command Code 로컬 CLI(cmd / Windows는 cmdc)를 시간당 클라우드 과금 없이 자동 전환 풀에 연동합니다."}
+                        ? "PC의 공식 Antigravity CLI(agy) 또는 Gemini CLI(gemini)를 연결하면 채팅·코드 작업·변경 Diff가 모두 Agentrick 안에서 실행됩니다."
+                        : "PC의 공식 Command Code 로컬 CLI(cmd / Windows는 cmdc)를 시간당 클라우드 과금 없이 Agentrick 안에서 바로 실행합니다."}
                   </p>
                   {usage?.signedIn && (
                     <div className="usage-row">
@@ -1188,41 +1218,51 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                         onChange={(e) => inspect(e.target.checked ? "confirm" : "revoke")}
                       />
                       {provider === "claude"
-                        ? "Claude Settings → Usage에서 추가 사용량(Usage credits)을 껐습니다. 자동 전환 연동에 포함합니다."
+                        ? "Claude Settings → Usage에서 추가 사용량(Usage credits)을 껐습니다. 앱 내 사용 및 자동 전환에 포함합니다."
                         : provider === "command"
                           ? "Command Code 로컬 CLI(무료·구독 티어)로만 실행하며 시간당 Cloud 과금은 사용하지 않습니다."
-                          : "Antigravity / Gemini CLI의 인증 및 과금·한도 설정을 확인했습니다. 자동 전환 연동에 포함합니다."}
+                          : "Antigravity / Gemini CLI의 인증 및 과금·한도 설정을 확인했습니다. 앱 내 사용 및 자동 전환에 포함합니다."}
                     </label>
                   )}
-                  {usage?.confirmed && !usage.reason && (
-                    <button className="secondary" disabled={disabled} onClick={() => choose(AUTO_TAB)}>
-                      <ArrowRightLeft />
-                      자동 전환 순서 보기
-                    </button>
+                  {currentReadyDirect && (
+                    <div className="account-actions">
+                      <button className="primary" disabled={disabled} onClick={() => select(selected, true)}>
+                        이 계정으로 앱에서 바로 대화
+                      </button>
+                      <button className="secondary" disabled={disabled} onClick={() => choose(AUTO_TAB)}>
+                        <ArrowRightLeft />
+                        자동 전환 순서 보기
+                      </button>
+                    </div>
                   )}
                 </div>
               )}
-              <div className="account-actions">
-                <button className="secondary" disabled={waiting} onClick={() => page(current, "login")}>
-                  <Globe />
-                  공식 로그인 <ArrowUpRight />
-                </button>
-                <button className="secondary" disabled={waiting} onClick={() => page(current, "usage")}>
-                  {provider === "gemini" ? "요금 안내" : "사용량 설정"}
-                  <ExternalLink />
-                </button>
-                <button
-                  className="icon-button"
-                  title="공식 도움말"
-                  aria-label="공식 도움말"
-                  disabled={waiting}
-                  onClick={() => page(current, "docs")}
-                >
-                  <BookOpen />
-                </button>
+              <div className="external-ref">
+                <small className="external-ref-label">
+                  참고 · 공식 웹사이트 (과금·사용량 설정 확인용, 앱 연결은 위 CLI 버튼 사용)
+                </small>
+                <div className="account-actions">
+                  <button className="secondary" disabled={waiting} onClick={() => page(current, "login")}>
+                    <Globe />
+                    공식 로그인 <ArrowUpRight />
+                  </button>
+                  <button className="secondary" disabled={waiting} onClick={() => page(current, "usage")}>
+                    {provider === "gemini" ? "요금 안내" : "사용량 설정"}
+                    <ExternalLink />
+                  </button>
+                  <button
+                    className="icon-button"
+                    title="공식 도움말"
+                    aria-label="공식 도움말"
+                    disabled={waiting}
+                    onClick={() => page(current, "docs")}
+                  >
+                    <BookOpen />
+                  </button>
+                </div>
               </div>
               <p>
-                로그인 상태와 로그아웃은 공식 사이트 또는 공식 CLI에서 관리하세요. Agentrick은 비밀번호나
+                로그인 상태와 로그아웃은 공식 CLI 또는 공식 사이트에서 관리하세요. Agentrick은 비밀번호나
                 로그인 토큰을 읽지 않습니다.
               </p>
             </>
@@ -1231,17 +1271,10 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
             <div className={"account-guide" + (info.cloud ? "" : " unavailable")}>
               <strong>
                 <Cloud />
-                {info.service}
+                {info.service} · 과금 및 요금제 안내
               </strong>
-              <p>{info.steps}</p>
               <p>{info.billing}</p>
             </div>
-          )}
-          {current && info.cloud && (
-            <p>
-              공식 클라우드를 선택하면 요청을 복사해 공식 창에서 보낼 수 있습니다. 로컬 파일과 대화 내역은
-              자동 전송되지 않습니다.
-            </p>
           )}
           {busy && <p>실행이 끝나면 계정을 전환할 수 있습니다.</p>}
           {status && (
@@ -1269,13 +1302,45 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
             프로필 만들기
           </button>
         ) : (
-          <button className="primary" disabled={disabled || !info.cloud} onClick={() => select(current.id)}>
-            {info.cloud
-              ? session.cloudAccount === current.id && !session.direct
-                ? "현재 세션으로 돌아가기"
-                : "공식 클라우드 선택"
-              : "시간 요금으로 실행 불가"}
-          </button>
+          <>
+            {info.cloud && (
+              <button
+                className="secondary"
+                disabled={disabled}
+                title="로컬 CLI 없이 공식 웹 창에 요청을 복사·연결하는 보조 모드"
+                onClick={() => select(current.id, false)}
+              >
+                {session.cloudAccount === current.id && !session.direct
+                  ? "공식 웹 세션 유지"
+                  : "공식 클라우드 선택"}
+              </button>
+            )}
+            {currentReadyDirect ? (
+              <button
+                className="primary"
+                disabled={disabled}
+                onClick={() => select(current.id, true)}
+              >
+                {session.cloudAccount === current.id && session.direct
+                  ? "현재 세션으로 돌아가기"
+                  : "이 계정으로 앱에서 사용"}
+              </button>
+            ) : currentPendingConfirm ? (
+              <button
+                className="primary"
+                disabled={disabled}
+                onClick={() => inspect("confirm", current.id)}
+              >
+                활성화하고 앱에서 사용
+              </button>
+            ) : (
+              <button className="primary" disabled>
+                {provider === "command"
+                  ? "로컬 CLI 로그인 후 앱에서 사용"
+                  : "위 CLI 로그인·활성화 후 앱에서 사용"}
+              </button>
+            )}
+          </>
         )}
       </footer>
     </Modal>

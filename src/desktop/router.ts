@@ -24,6 +24,7 @@ import {
   type Subscription,
   type WebAccount,
   type WorkspaceCapabilities,
+  type WorkspaceChanges,
 } from "../shared/cloud.ts"
 import { check, errorText } from "../shared/safety.ts"
 import {
@@ -47,11 +48,14 @@ import {
   buildHandoffPrompt,
   classifyProviderError,
   DEFAULT_QUOTA_COOLDOWN_SEC,
+  diffWorkspaceSnapshots,
   extractTranscript,
   formatResetClock,
   parseResetTime,
   readGitWorkspaceState,
+  readWorkspaceChanges,
   RESEED_HISTORY_CAP,
+  snapshotWorkspaceFiles,
   type FileSnapshot,
 } from "./failover.ts"
 
@@ -509,6 +513,13 @@ export class ProviderRouter {
     return discoverWorkspaceCapabilities(folder?.root, this.remoteControl.allStates())
   }
 
+  async workspaceChanges(sessionId: string): Promise<WorkspaceChanges> {
+    const session = this.store.find("sessions", sessionId)
+    const folder = session ? this.store.find("resources", session.resource) : undefined
+    if (!folder) return { isGit: false, files: [] }
+    return readWorkspaceChanges(folder.root)
+  }
+
   async remoteControlAction(
     provider: RemoteProvider,
     action: "start" | "stop" | "status",
@@ -622,13 +633,24 @@ export class ProviderRouter {
   }
 
   direct: NonNullable<Engine["direct"]> = async (job, signal, save, event) => {
-    if (!job.autoSwitch) return this.codex.direct(job, signal, save, event)
-
     const config = this.getFailover()
-    const accounts = config.order
-      .map((id) => this.store.find("accounts", id))
-      .filter((a): a is WebAccount => !!a && DIRECT_PROVIDERS.has(a.provider))
-    check(accounts.length > 0, "자동 전환에 연동된 계정이 없습니다. 계정 및 클라우드에서 계정을 연결하세요.")
+    let accounts: WebAccount[]
+    if (!job.autoSwitch && job.subscription) {
+      const pinned = this.store.find("accounts", job.subscription)
+      check(pinned && DIRECT_PROVIDERS.has(pinned.provider), "선택한 AI 계정을 확인하세요.")
+      const fallbacks = config.enabled
+        ? config.order
+            .filter((id) => id !== pinned.id)
+            .map((id) => this.store.find("accounts", id))
+            .filter((a): a is WebAccount => !!a && DIRECT_PROVIDERS.has(a.provider))
+        : []
+      accounts = [pinned, ...fallbacks]
+    } else {
+      accounts = config.order
+        .map((id) => this.store.find("accounts", id))
+        .filter((a): a is WebAccount => !!a && DIRECT_PROVIDERS.has(a.provider))
+      check(accounts.length > 0, "자동 전환에 연동된 계정이 없습니다. 계정 및 클라우드에서 계정을 연결하세요.")
+    }
 
     const folder = job.resources.session
     const workspaceRoot = folder?.root
@@ -658,6 +680,8 @@ export class ProviderRouter {
       if (gitStateCache === undefined) gitStateCache = await readGitWorkspaceState(workspaceRoot)
       return gitStateCache
     }
+    const beforeSnap =
+      isAgentMode && workspaceRoot && folder?.write ? await snapshotWorkspaceFiles(workspaceRoot) : null
 
     for (const account of accounts) {
       signal.throwIfAborted()
@@ -864,6 +888,20 @@ export class ProviderRouter {
           if (session && session.activeAccount !== account.id) {
             session.activeAccount = account.id
             this.store.put("sessions", session)
+          }
+
+          if (beforeSnap && workspaceRoot) {
+            const changes = await diffWorkspaceSnapshots(workspaceRoot, beforeSnap)
+            for (const change of changes) {
+              event("file", {
+                path: change.path,
+                change: change.change,
+                diff: change.diff,
+                profile: account.provider,
+                accountId: account.id,
+                accountName: account.name,
+              })
+            }
           }
 
           event("profile", {

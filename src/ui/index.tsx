@@ -19,12 +19,14 @@ import {
   Sun,
   Moon,
   PanelLeft,
+  PanelRight,
   Pencil,
   Plus,
   RefreshCw,
   Search,
   Settings2,
   Sliders,
+  Sparkles,
   Square,
   SquarePen,
   Trash2,
@@ -48,10 +50,12 @@ import {
   type AccountStatus,
   type AgentMode,
   type FailoverConfig,
+  type Provider,
   type ReasoningEffort,
 } from "../shared/cloud.ts"
 import { Settings } from "./settings.tsx"
 import { ConversationLog, RunHistory } from "./conversation.tsx"
+import { WorkspacePane } from "./workspace.tsx"
 import { Editor } from "./editor.tsx"
 import "@fontsource-variable/pretendard"
 import "@xyflow/react/dist/style.css"
@@ -84,6 +88,7 @@ function App() {
   const [flow, setFlow] = useState<SavedWorkflow>()
   const [expanded, setExpanded] = useState(true)
   const [history, setHistory] = useState(false)
+  const [workspaceOpen, setWorkspaceOpen] = useState(false)
   const [runId, setRunId] = useState<string>()
   const [query, setQuery] = useState("")
   const [error, setError] = useState("")
@@ -104,7 +109,8 @@ function App() {
   const activeAutoAccount = autoSwitch
     ? overview?.accounts.find((a) => a.id === session?.activeAccount)
     : undefined
-  const web = account && !session?.direct
+  const web = !!account && !session?.direct
+  const inAppAi = autoSwitch || (!!account && !!session?.direct)
   const link = account && session?.cloudLinks?.[account.id]
   const resource = overview?.resources.find((item) => item.id === session?.resource)
   const loaded = conversation?.session.id === sessionId && conversation !== undefined
@@ -324,6 +330,16 @@ function App() {
       },
     ],
     "/help": ["사용 가능한 명령어", () => setHelp(true)],
+    "/workspace": [
+      "작업 공간 (파일 탐색·변경 Diff·AI 전환)",
+      () => {
+        setWorkspaceOpen((old) => {
+          const next = !old
+          if (next) setHistory(false)
+          return next
+        })
+      },
+    ],
     "/workflow": ["로컬 워크플로 편집기", () => setEditor(true)],
   }
   const options =
@@ -344,7 +360,7 @@ function App() {
     setHelp(false)
     void attempt(async () => {
       try {
-        if (web) {
+        if (web && account) {
           await call("cloud_prepare", sessionId, account.id, text)
           updateText("")
           await refresh()
@@ -412,6 +428,7 @@ function App() {
     })
   }
   function inspect(id: string) {
+    setWorkspaceOpen(false)
     setHistory(true)
     setRunId(id)
   }
@@ -446,10 +463,19 @@ function App() {
     .map((id) => accountById.get(id))
     .filter((item): item is NonNullable<typeof item> => !!item)
   const readyPoolCount = overview.failover.order.filter((id) => poolById.get(id)?.eligible).length
-  const activePool = activeAutoAccount
-    ? poolById.get(activeAutoAccount.id)
-    : linkedAccounts.length
-      ? poolById.get(linkedAccounts[0].id)
+  const readyAccounts = overview.accounts.filter((a) => poolById.get(a.id)?.eligible)
+  const directAccounts =
+    account && session.direct && !readyAccounts.some((a) => a.id === account.id)
+      ? [account, ...readyAccounts]
+      : readyAccounts
+  const activePool = autoSwitch
+    ? activeAutoAccount
+      ? poolById.get(activeAutoAccount.id)
+      : linkedAccounts.length
+        ? poolById.get(linkedAccounts[0].id)
+        : undefined
+    : account && session.direct
+      ? poolById.get(account.id)
       : undefined
   const activeQuotaPct =
     activePool?.remaining && activePool.remaining.length > 0
@@ -457,6 +483,39 @@ function App() {
       : undefined
   const webHandoffAccount = overview.accounts.find((a) => providers[a.provider].cloud)
   const filtered = overview.sessions.filter((s) => s.name.toLowerCase().includes(query.toLowerCase()))
+  const selectAiMode = (val: string) => {
+    if (val === "__connect__") {
+      openAccounts("auto")
+      return
+    }
+    if (val === "__auto__") {
+      void attempt(async () => {
+        await call("failover_select", session.id, true)
+        await refresh()
+      })
+      return
+    }
+    if (val === "__local__") {
+      void attempt(async () => {
+        await call("cloud_select", session.id, null)
+        await refresh()
+      })
+      return
+    }
+    if (val.startsWith("direct:")) {
+      const targetId = val.slice("direct:".length)
+      void attempt(async () => {
+        await call("cloud_select", session.id, targetId, true)
+        await refresh()
+      })
+    }
+  }
+  const insertMention = (relPath: string) => {
+    const token = `@${relPath}`
+    const prefix = text && !/\s$/.test(text) ? `${text} ` : text
+    updateText(`${prefix}${token} `)
+    prompt.current?.focus()
+  }
   const selectExample = async () => {
     const nextProfile = { ...session.profiles, order: ["mock-a", "mock-shared", "mock-b"] }
     const filename = `note-${crypto.randomUUID().slice(0, 6)}.txt`
@@ -507,7 +566,27 @@ function App() {
         </div>
         <div className="bar-actions">
           {!editor && (
-            <button className={history ? "selected" : ""} onClick={() => setHistory(!history)}>
+            <button
+              className={workspaceOpen ? "selected" : ""}
+              onClick={() => {
+                const next = !workspaceOpen
+                setWorkspaceOpen(next)
+                if (next) setHistory(false)
+              }}
+            >
+              <PanelRight />
+              작업 공간
+            </button>
+          )}
+          {!editor && (
+            <button
+              className={history ? "selected" : ""}
+              onClick={() => {
+                const next = !history
+                setHistory(next)
+                if (next) setWorkspaceOpen(false)
+              }}
+            >
               <History />
               실행 기록
             </button>
@@ -641,7 +720,9 @@ function App() {
                     ? `${providers[activeAutoAccount.provider].name} · ${activeAutoAccount.name}`
                     : "자동 전환 연동"
                   : account
-                    ? account.name
+                    ? session.direct
+                      ? `${providers[account.provider].name} · ${account.name}`
+                      : account.name
                     : "로컬 PC"}
               </span>
               <small>
@@ -652,7 +733,9 @@ function App() {
                   : web
                     ? "공식 웹"
                     : session.direct
-                      ? "Codex"
+                      ? activeQuotaPct !== undefined
+                        ? `${activeQuotaPct}% · 앱 내`
+                        : "앱 내 직접"
                       : "오프라인"}
               </small>
             </button>
@@ -688,19 +771,23 @@ function App() {
                                 .join(" → ")
                             : "연동 계정 없음")
                         : account
-                          ? (session.direct ? "Codex" : providers[account.provider].service) +
-                            " · " +
-                            account.name
-                          : "로컬 PC · " + model}{" "}
+                          ? session.direct
+                            ? `${providers[account.provider].name} · ${account.name} (앱 내 직접 사용)`
+                            : `${providers[account.provider].service} · ${account.name}`
+                          : readyPoolCount > 0
+                            ? "로컬 PC · " + model
+                            : "4대 AI 통합 워크벤치 · 계정을 연결하면 앱 안에서 바로 사용"}{" "}
                     </p>
                     <p>
                       {autoSwitch
-                        ? "한 계정의 사용량이 다 되면 다음 AI 계정으로 문맥을 자동 인계해 작업을 계속합니다."
+                        ? "모든 채팅·코드 편집·변경 내역을 앱 안에서 처리하며, 한도 소진 시 다음 AI로 자동 전환합니다."
                         : web
-                          ? "공식 클라우드 환경에서 작업합니다."
+                          ? "공식 클라우드 웹 환경에 연결되어 있습니다."
                           : session.direct
-                            ? "구독 한도를 확인한 후 대화를 시작합니다."
-                            : folderName + "  /  " + session.files.join(", ")}
+                            ? `${folderName} · 모든 채팅·코드 편집·파일 diff를 앱 안에서 바로 처리합니다.`
+                            : folderName +
+                              "  /  " +
+                              (session.files.length ? session.files.join(", ") : "작업 공간에서 파일 탐색")}
                     </p>
                   </div>
                 </div>
@@ -721,7 +808,7 @@ function App() {
                       : `${paused.state === "waiting" ? "한도 대기" : "일시정지"} · ${paused.name.slice(0, 26)}`}{" "}
                     <b>지금 재개</b>
                   </button>
-                  {paused.state === "waiting" && autoSwitch && webHandoffAccount && (
+                  {paused.state === "waiting" && inAppAi && webHandoffAccount && (
                     <button
                       className="secondary web-handoff-btn"
                       onClick={() =>
@@ -747,7 +834,7 @@ function App() {
                   ))}
                 </div>
               )}
-              {web && (
+              {web && account && (
                 <div className="web-guide">
                   <strong>
                     {providers[account.provider].name} · {account.name}
@@ -780,11 +867,11 @@ function App() {
                   value={text}
                   placeholder={
                     autoSwitch
-                      ? "요청을 입력하세요. 사용량이 다 되면 연동된 다음 AI 계정으로 자동 전환합니다."
+                      ? "요청을 입력하세요. 앱 안에서 작업하며 한도 소진 시 다음 AI로 자동 전환합니다."
                       : web
                         ? "공식 서비스에서 보낼 요청을 입력하세요…"
-                        : session.direct
-                          ? "Codex에 요청하세요. 선택한 계정의 구독 한도를 사용합니다."
+                        : session.direct && account
+                          ? `${providers[account.provider].name}에 직접 요청하세요. 채팅·코드 편집·파일 diff가 앱 안에서 실행됩니다.`
                           : empty
                             ? "작업을 입력하거나 / 를 눌러 명령어를 확인하세요"
                             : "이어서 작업을 요청하세요…"
@@ -796,28 +883,52 @@ function App() {
                   onKeyDown={onInput}
                 />
                 <div className="composer-tools">
-                  {autoSwitch ? (
+                  {inAppAi ? (
                     <>
-                      <button className="account-choice chain-pills" onClick={() => openAccounts("auto")}>
-                        <ArrowRightLeft />
-                        {linkedAccounts.length ? (
-                          <>
-                            {linkedAccounts.slice(0, 4).map((item) => (
-                              <ServiceMark key={item.id} provider={item.provider} />
-                            ))}
-                            <span>
-                              {activeAutoAccount
-                                ? `${providers[activeAutoAccount.provider].name}${activeQuotaPct !== undefined ? ` · ${activeQuotaPct}%` : ""}`
-                                : `자동 전환 (${linkedAccounts.length})`}
-                            </span>
-                          </>
+                      <div className="ai-picker-wrap">
+                        {autoSwitch ? (
+                          <ArrowRightLeft size={14} className="ai-picker-icon" />
                         ) : (
-                          <span>연동 계정 설정</span>
+                          account && <ServiceMark provider={account.provider} />
                         )}
-                        <ChevronDown />
-                      </button>
+                        <select
+                          className="composer-select ai-picker"
+                          aria-label="사용할 AI 선택"
+                          title="앱 안에서 사용할 AI 또는 자동 전환 선택"
+                          disabled={busy}
+                          value={autoSwitch ? "__auto__" : account ? `direct:${account.id}` : "__auto__"}
+                          onChange={(e) => selectAiMode(e.target.value)}
+                        >
+                          <option value="__auto__">
+                            {autoSwitch && activeAutoAccount
+                              ? `자동 전환 · ${providers[activeAutoAccount.provider].name}${activeQuotaPct !== undefined ? ` (${activeQuotaPct}%)` : ""}`
+                              : `자동 전환 (${linkedAccounts.length}개 연동)`}
+                          </option>
+                          {directAccounts.length > 0 && (
+                            <optgroup label="앱에서 특정 AI 직접 사용">
+                              {directAccounts.map((acc) => {
+                                const accPool = poolById.get(acc.id)
+                                const rem =
+                                  accPool?.remaining && accPool.remaining.length > 0
+                                    ? Math.min(...accPool.remaining)
+                                    : undefined
+                                return (
+                                  <option key={acc.id} value={`direct:${acc.id}`}>
+                                    {providers[acc.provider].name} · {acc.name}
+                                    {rem !== undefined ? ` (${rem}%)` : ""}
+                                  </option>
+                                )
+                              })}
+                            </optgroup>
+                          )}
+                          <optgroup label="관리 및 전환">
+                            <option value="__connect__">+ AI 계정 연결·관리…</option>
+                            <option value="__local__">오프라인 테스트 (로컬 Mock)</option>
+                          </optgroup>
+                        </select>
+                      </div>
                       <span className="divider" />
-                      <button title="에이전트 작업 폴더 및 읽기/쓰기 권한" onClick={() => setPanel("files")}>
+                      <button title="작업 폴더와 파일" onClick={() => setPanel("files")}>
                         <Folder />
                         {folderName}
                         {!resource?.write ? " (읽기 전용)" : ""}
@@ -865,54 +976,58 @@ function App() {
                       </select>
                       <span className="spacer" />
                       <IconButton
+                        icon={GitBranch}
+                        title="워크플로 실행 (현재 연결된 AI로 실행)"
+                        disabled={busy || !!confirmWrite}
+                        click={() => runWorkflow()}
+                      />
+                      {account?.provider === "codex" && session.direct && (
+                        <IconButton
+                          icon={Cloud}
+                          title="입력한 요청으로 Codex Cloud에서 새 작업 시작"
+                          disabled={busy || !text.trim()}
+                          click={() => setPanel("submit")}
+                        />
+                      )}
+                      <IconButton
                         icon={Sliders}
                         title="환경 설정 (자동화·모델·폴더)"
                         disabled={busy}
                         click={() => setPanel("settings")}
                       />
-                      {linkedAccounts.length > 0 && (
+                      {(linkedAccounts.length > 0 || (account && session.direct)) && (
                         <IconButton
                           icon={Terminal}
                           title="현재 프로젝트에서 네이티브 CLI 터미널 열기"
                           disabled={busy}
                           click={() =>
                             void attempt(async () => {
-                              await call("open_cli_terminal", session.id)
+                              await call(
+                                "open_cli_terminal",
+                                session.id,
+                                !autoSwitch && account ? account.id : undefined,
+                              )
                             })
                           }
                         />
                       )}
                     </>
-                  ) : account ? (
+                  ) : web && account ? (
                     <>
                       <button className="account-choice" onClick={() => openAccounts()}>
                         <ServiceMark provider={account.provider} />
                         {providers[account.provider].name} · {account.name}
                         <ChevronDown />
                       </button>
-                      {session.direct && (
-                        <button
-                          disabled={busy || !text.trim()}
-                          onClick={() => setPanel("submit")}
-                          title="입력한 요청으로 Codex Cloud에서 새 작업 시작"
-                        >
-                          <Cloud />
-                          클라우드 실행
-                        </button>
-                      )}
-                      {web && (
-                        <>
-                          <button title="클라우드 작업 링크" onClick={() => setPanel("task")}>
-                            <Link2 />
-                            {link ? "작업 연결됨" : "작업 링크 연결"}
-                          </button>
-                          <IconButton
-                            icon={ExternalLink}
-                            title="공식 작업 열기"
-                            click={() => attempt(() => call("cloud_open", session.id, account.id))}
-                          />
-                        </>
-                      )}
+                      <button title="클라우드 작업 링크" onClick={() => setPanel("task")}>
+                        <Link2 />
+                        {link ? "작업 연결됨" : "작업 링크 연결"}
+                      </button>
+                      <IconButton
+                        icon={ExternalLink}
+                        title="공식 작업 열기"
+                        click={() => attempt(() => call("cloud_open", session.id, account.id))}
+                      />
                       <span className="spacer" />
                     </>
                   ) : (
@@ -927,6 +1042,16 @@ function App() {
                         <Layers />
                         {model}
                         <ChevronDown />
+                      </button>
+                      <span className="divider" />
+                      <button
+                        title="연결된 AI로 전환하거나 새 AI 계정 연결"
+                        onClick={() =>
+                          readyPoolCount > 0 ? selectAiMode("__auto__") : openAccounts("auto")
+                        }
+                      >
+                        <ArrowRightLeft />
+                        {readyPoolCount > 0 ? `AI 전환 (${readyPoolCount})` : "AI 연결"}
                       </button>
                       <div className="spacer" />
                       <IconButton
@@ -968,6 +1093,55 @@ function App() {
                   )}
                 </div>
               </div>
+              {empty && inAppAi && (
+                <div className="quick">
+                  <button
+                    onClick={() => {
+                      updateText("이 프로젝트의 구조와 핵심 파일 역할을 요약해 줘.")
+                      prompt.current?.focus()
+                    }}
+                  >
+                    <Sparkles />
+                    프로젝트 구조 요약
+                  </button>
+                  <button
+                    onClick={() => {
+                      updateText("현재 프로젝트의 최근 변경 사항이나 잠재적 버그를 점검해 줘.")
+                      prompt.current?.focus()
+                    }}
+                  >
+                    <FileText />
+                    코드·변경 사항 리뷰
+                  </button>
+                  <button onClick={() => runWorkflow()}>
+                    <Workflow />
+                    워크플로 실행
+                  </button>
+                  <button
+                    onClick={() => {
+                      setWorkspaceOpen(true)
+                      setHistory(false)
+                    }}
+                  >
+                    <PanelRight />
+                    작업 공간 열기
+                  </button>
+                  <button onClick={() => openAccounts("auto")}>
+                    <ArrowRightLeft />
+                    AI 계정 관리
+                  </button>
+                </div>
+              )}
+              {empty && !account && !autoSwitch && readyPoolCount === 0 && (
+                <div className="home-connect-strip">
+                  {(["claude", "codex", "gemini", "command"] as Provider[]).map((prov) => (
+                    <button key={prov} className="home-ai-pill" onClick={() => openAccounts("auto")}>
+                      <ServiceMark provider={prov} />
+                      <span>{providers[prov].name} 연결</span>
+                    </button>
+                  ))}
+                </div>
+              )}
               {empty && !account && !autoSwitch && (
                 <div className="quick">
                   {readyPoolCount > 0 ? (
@@ -1014,7 +1188,35 @@ function App() {
               )}
             </div>
             <footer className="context">
-              {account || autoSwitch ? (
+              {inAppAi ? (
+                <>
+                  <button
+                    onClick={() => {
+                      const next = !workspaceOpen
+                      setWorkspaceOpen(next)
+                      if (next) setHistory(false)
+                    }}
+                  >
+                    <PanelRight />
+                    작업 공간
+                  </button>
+                  <button onClick={() => attempt(() => call("show_folder", session.resource))}>
+                    <FolderOpen />
+                    폴더 열기
+                  </button>
+                  <button
+                    onClick={() =>
+                      attempt(async () => {
+                        await call("cloud_select", session.id, null)
+                        await refresh()
+                      })
+                    }
+                  >
+                    <ArrowRight />
+                    로컬 PC로 전환
+                  </button>
+                </>
+              ) : web ? (
                 <button
                   onClick={() =>
                     attempt(async () => {
@@ -1036,6 +1238,16 @@ function App() {
                     <FolderOpen />
                     폴더 열기
                   </button>
+                  <button
+                    onClick={() => {
+                      const next = !workspaceOpen
+                      setWorkspaceOpen(next)
+                      if (next) setHistory(false)
+                    }}
+                  >
+                    <PanelRight />
+                    작업 공간
+                  </button>
                 </>
               )}
               <span className="spacer" />
@@ -1052,6 +1264,39 @@ function App() {
               </span>
             </footer>
           </div>
+          {workspaceOpen && (
+            <WorkspacePane
+              session={session}
+              resource={resource}
+              accounts={overview.accounts}
+              pool={pool}
+              failover={overview.failover}
+              revision={revision}
+              busy={busy}
+              remote={overview.remote}
+              onInsertMention={insertMention}
+              onOpenFiles={() => setPanel("files")}
+              onOpenAccounts={openAccounts}
+              onSelectAuto={async () => {
+                await attempt(async () => {
+                  await call("failover_select", session.id, true)
+                  await refresh()
+                })
+              }}
+              onSelectDirect={async (accountId) => {
+                await attempt(async () => {
+                  await call("cloud_select", session.id, accountId, true)
+                  await refresh()
+                })
+              }}
+              onRefreshPool={async () => {
+                await attempt(async () => {
+                  setPool(await call("pool_status", true))
+                })
+              }}
+              close={() => setWorkspaceOpen(false)}
+            />
+          )}
           {history && (
             <RunHistory
               runs={runs}

@@ -883,21 +883,20 @@ export function Settings({
         </>
       ) : (
         <>
-          <button className="secondary" onClick={() => accounts()}>
-            계정 및 클라우드 열기
-          </button>
+          <div className="account-guide">
+            <strong>실제 AI(Claude · Codex · Gemini · Command Code)는 계정 허브에서 바로 사용</strong>
+            <p>
+              아래 프로필은 오프라인 테스트용 모의(Mock) 프로필입니다. 실제 AI 계정으로 앱 안에서 대화하고
+              코드를 작업하려면 계정 허브에서 연결하세요.
+            </p>
+            <div className="account-actions">
+              <button className="primary" onClick={() => accounts("auto")}>
+                <ArrowRightLeft size={15} />
+                4대 AI 계정 허브 열기
+              </button>
+            </div>
+          </div>
           <ProfileOrder settings={prefs} onChange={setPrefs} />
-          <details>
-            <summary>구독 CLI 연결 상태</summary>
-            {Object.entries(catalog)
-              .filter(([, p]) => p.reason)
-              .map(([key, profile]) => (
-                <div className="provider" key={key}>
-                  <strong>{profile.name} · 사용 중지</strong>
-                  <p>{profile.reason}</p>
-                </div>
-              ))}
-          </details>
         </>
       )
     action = submit("저장", async () => {

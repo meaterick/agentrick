@@ -3,7 +3,7 @@ import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { createTwoFilesPatch } from "diff"
 import type { Change, Folder } from "../shared/model.ts"
-import { check, clean, relativePath } from "../shared/safety.ts"
+import { check, clean, redact, relativePath } from "../shared/safety.ts"
 
 const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOENT"
 
@@ -70,7 +70,7 @@ function withFile<T>(resource: Folder, name: string, operation: (target: string,
   }
 }
 
-export function readFile(resource: Folder, name: string, optional = false): string | null {
+function readRawText(resource: Folder, name: string, optional: boolean): string | null {
   return withFile(resource, name, (target, stat) => {
     if (!stat && optional) return null
     check(stat, `${name} 파일이 없습니다.`)
@@ -92,13 +92,25 @@ export function readFile(resource: Folder, name: string, optional = false): stri
         offset += count
       }
       check(offset < buffer.length, "256 KiB 이하의 파일을 선택하세요.")
-      return clean(
-        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, offset)),
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+        buffer.subarray(0, offset),
       )
+      check(!text.includes("\0"), "256 KiB 이하의 UTF-8 텍스트를 사용하세요.")
+      return text
     } finally {
       fs.closeSync(fd)
     }
   })
+}
+
+export function readFile(resource: Folder, name: string, optional = false): string | null {
+  const text = readRawText(resource, name, optional)
+  return text === null ? null : clean(text)
+}
+
+export function readFilePreview(resource: Folder, name: string): string {
+  const text = readRawText(resource, name, false) ?? ""
+  return redact(text)
 }
 
 export function writeFile(resource: Folder, name: string, text: string) {

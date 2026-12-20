@@ -141,6 +141,16 @@ export interface RemoteControlState {
   url?: string
   message?: string
 }
+export interface WorkspaceFileChange {
+  path: string
+  status: "added" | "modified" | "deleted"
+  diff: string
+}
+export interface WorkspaceChanges {
+  isGit: boolean
+  branch?: string
+  files: WorkspaceFileChange[]
+}
 export interface WorkspaceCapabilities {
   instructions: string[]
   mcpServers: { name: string; source: string }[]
@@ -183,6 +193,7 @@ export interface CloudOperations {
   clear_cooldown: (id: string) => void
   handoff_web: (session: string, account: string) => void
   workspace_capabilities: (session: string) => WorkspaceCapabilities
+  workspace_changes: (session: string) => WorkspaceChanges
   remote_control: (
     provider: RemoteProvider,
     action: "start" | "stop" | "status",

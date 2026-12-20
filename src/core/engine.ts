@@ -445,11 +445,22 @@ export class Engine {
       }
       const resource = node?.resource && job.resources[node.resource]
       const file = String(values.path)
-      if (job.subscription || job.autoSwitch) {
-        check(!node && this.direct, "구독 프로필을 사용할 수 없습니다.")
+      const useDirectAi =
+        (job.subscription || job.autoSwitch) &&
+        (!node || (node.type === "agent" && !node.profile && !job.node_profiles?.[key]))
+      if (useDirectAi) {
+        check(this.direct, "구독 프로필을 사용할 수 없습니다.")
+        const directJob: Job = node
+          ? {
+              ...job,
+              prompt: clean(String(values.prompt ?? "")),
+              resources: { ...job.resources, session: job.resources.$session },
+              steps: { message: step },
+            }
+          : job
         step.outputs = {
           text: await this.direct(
-            job,
+            directJob,
             signal,
             () => this.save(job),
             (kind, body) => this.store.append(job, kind, { node: key, ...body }),

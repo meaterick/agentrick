@@ -161,6 +161,8 @@ async function request(local: Runtime, method: string, args: unknown[]) {
       )
     case "workspace_capabilities":
       return router.workspaceCapabilities(String(args[0]))
+    case "workspace_changes":
+      return router.workspaceChanges(String(args[0]))
     case "remote_control":
       return router.remoteControlAction(
         args[0] as RemoteProvider,

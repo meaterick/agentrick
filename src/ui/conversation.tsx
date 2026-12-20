@@ -4,22 +4,32 @@ import {
   Box,
   Check,
   ChevronRight,
+  Copy,
   FileCode2,
   GitBranch,
+  Loader2,
   Pause,
   Play,
   RotateCcw,
   Square,
   Terminal,
+  Wrench,
   X,
 } from "lucide-react"
 import { active, type Action, type Entry, type Run } from "../shared/model.ts"
 import { isProvider, providers, type TokenUsage } from "../shared/cloud.ts"
 import { catalog } from "../shared/profiles.ts"
 import { IconButton, State, stateNames } from "./common.tsx"
+import { Markdown } from "./markdown.tsx"
 
 type Control = (id: string, action: Action, key?: string) => void
-type Line = { entry: Entry; text: string; usage?: TokenUsage }
+type Line = {
+  entry: Entry
+  text: string
+  usage?: TokenUsage
+  tools?: Entry[]
+}
+
 function lines(events: Entry[]) {
   const result: Line[] = []
   const streams = new Map<string, Line>()
@@ -37,6 +47,19 @@ function lines(events: Entry[]) {
       streams.set(id, row)
       lastStreamByRun.set(entry.run, row)
       result.push(row)
+      continue
+    }
+    if (kind === "agent_tool") {
+      const prev = result.at(-1)
+      if (prev && prev.entry.kind === "agent_tool_group" && prev.entry.run === entry.run) {
+        prev.tools!.push(entry)
+        continue
+      }
+      result.push({
+        entry: { ...entry, kind: "agent_tool_group" },
+        text: "",
+        tools: [entry],
+      })
       continue
     }
     if (kind === "result" && body.node === "message") {
@@ -98,11 +121,59 @@ function formatShortReset(epochSec: unknown) {
   })
 }
 
-function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
+function diffStats(patch: string) {
+  let added = 0
+  let removed = 0
+  for (const line of patch.split("\n")) {
+    if (line.startsWith("+") && !line.startsWith("+++")) added++
+    else if (line.startsWith("-") && !line.startsWith("---")) removed++
+  }
+  return { added, removed }
+}
+
+function AssistantMessage({
+  profile,
+  time,
+  text,
+  usage,
+}: {
+  profile: string
+  time: string
+  text: string
+  usage?: TokenUsage
+}) {
+  const [copied, setCopied] = useState(false)
+  const usageText = usage ? formatUsageLine(usage) : ""
+  const copyAll = () => {
+    void navigator.clipboard?.writeText(text)
+    setCopied(true)
+    window.setTimeout(() => setCopied(false), 1500)
+  }
+  return (
+    <section className="assistant-line">
+      <header>
+        <img width={24} src="./icon.png" alt="" />
+        <strong>{profile}</strong>
+        <time>{time}</time>
+        <button type="button" className="copy-msg-btn" title="응답 전체 복사" onClick={copyAll}>
+          {copied ? <Check size={13} /> : <Copy size={13} />}
+          {copied ? "복사됨" : "복사"}
+        </button>
+      </header>
+      <div className="assistant-content">
+        <Markdown text={text} />
+      </div>
+      {usageText && <footer className="usage-meta">{usageText}</footer>}
+    </section>
+  )
+}
+
+function EventLine({ line, busy, inspect }: { line: Line; busy: boolean; inspect: () => void }) {
   const {
     entry: { kind, body, stamp },
     text,
     usage,
+    tools,
   } = line
   const rawProfile = String(body.profile || "")
   const baseProfile = isProvider(rawProfile)
@@ -156,17 +227,39 @@ function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
       </div>
     )
   if (kind === "stream") {
-    const usageText = usage ? formatUsageLine(usage) : ""
+    return <AssistantMessage profile={profile} time={time} text={text} usage={usage} />
+  }
+  if (kind === "agent_tool_group" && tools?.length) {
+    const lastTool = tools.at(-1)!
+    const anyRunning = busy && tools.some((t) => t.body.status === "running")
+    const lastSummary =
+      typeof lastTool.body.summary === "string" && lastTool.body.summary ? ` · ${lastTool.body.summary}` : ""
     return (
-      <section className="assistant-line">
-        <header>
-          <img width={24} src="./icon.png" alt="" />
-          <strong>{profile}</strong>
-          <time>{time}</time>
-        </header>
-        <div>{text}</div>
-        {usageText && <footer className="usage-meta">{usageText}</footer>}
-      </section>
+      <details className="event-line agent_tool_group" open={anyRunning}>
+        <summary>
+          {anyRunning ? <Loader2 size={15} className="spin" /> : <Wrench size={15} />}
+          <span>
+            {profile} 작업 과정 ({tools.length}단계) — {String(lastTool.body.tool || "도구")}
+            {lastSummary}
+          </span>
+          <ChevronRight size={13} />
+        </summary>
+        <div className="tool-timeline">
+          {tools.map((item) => {
+            const st = String(item.body.status ?? "done")
+            const summary = typeof item.body.summary === "string" ? item.body.summary : ""
+            return (
+              <div key={item.seq} className={"tool-step " + st}>
+                <span className="tool-name">{String(item.body.tool || "도구")}</span>
+                {summary && <span className="tool-summary">{summary}</span>}
+                <span className="tool-state">
+                  {st === "error" ? "오류" : st === "running" ? "실행 중" : "완료"}
+                </span>
+              </div>
+            )
+          })}
+        </div>
+      </details>
     )
   }
   if (kind === "workflow")
@@ -188,13 +281,37 @@ function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
         <ChevronRight size={14} />
       </button>
     )
+  if (kind === "file") {
+    const patch = String(body.diff ?? "")
+    const { added, removed } = diffStats(patch)
+    return (
+      <details className="event-line file">
+        <summary>
+          <FileCode2 size={15} />
+          <span>
+            {String(body.path)} · {body.change === "created" ? "새 파일" : "수정"}
+          </span>
+          {(added > 0 || removed > 0) && (
+            <span className="diff-count">
+              {added > 0 && <b className="plus">+{added}</b>}
+              {removed > 0 && <b className="minus">-{removed}</b>}
+            </span>
+          )}
+          <ChevronRight size={13} />
+        </summary>
+        <pre>
+          {patch.split("\n").map((s, i) => (
+            <div key={i} className={s.startsWith("+") ? "plus" : s.startsWith("-") ? "minus" : ""}>
+              {s || " "}
+            </div>
+          ))}
+        </pre>
+      </details>
+    )
+  }
   const resetText = formatShortReset(body.resetsAt)
-  const toolSummary = typeof body.summary === "string" && body.summary ? ` · ${body.summary}` : ""
-  const toolStatus =
-    body.status === "error" ? " (오류)" : body.status === "done" ? " (완료)" : ""
   const labels: Record<string, string> = {
     tool: `${body.node} · ${body.operation}`,
-    agent_tool: `${profile} · ${String(body.tool || "도구")}${toolSummary}${toolStatus}`,
     profile: `${profile} · ${stateNames[String(body.state)] || body.state}${resetText ? ` (${resetText} 갱신)` : ""}`,
     profile_skip: resetText
       ? `${profile} · 한도 소진(${resetText} 갱신)으로 건너뜀`
@@ -206,17 +323,10 @@ function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
         ? `${body.from} → ${body.to}로 작업 자동 인계${body.hasGitState ? " (Git 변경 상태 포함)" : ""}`
         : `${profile}에 작업 인계`,
     auto_resume: `한도 갱신 시각 도달 · 자동 재개`,
-    file: `${body.path} · ${body.change === "created" ? "새 파일" : "수정"}`,
     test: String(body.summary),
   }
   const Icon =
-    kind === "file"
-      ? FileCode2
-      : kind === "handoff"
-        ? ArrowRightLeft
-        : kind === "test" || kind === "agent_tool"
-          ? Terminal
-          : Box
+    kind === "handoff" ? ArrowRightLeft : kind === "test" ? Terminal : Box
   return (
     <details className={"event-line " + kind}>
       <summary>
@@ -224,19 +334,7 @@ function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
         {labels[kind] ?? kind}
         <ChevronRight size={13} />
       </summary>
-      {kind === "file" ? (
-        <pre>
-          {String(body.diff)
-            .split("\n")
-            .map((s, i) => (
-              <div key={i} className={s.startsWith("+") ? "plus" : s.startsWith("-") ? "minus" : ""}>
-                {s || " "}
-              </div>
-            ))}
-        </pre>
-      ) : (
-        <pre>{JSON.stringify(body, null, 2)}</pre>
-      )}
+      <pre>{JSON.stringify(body, null, 2)}</pre>
     </details>
   )
 }
@@ -265,7 +363,7 @@ export function ConversationLog({
     >
       <div className="conversation">
         {lines(events).map((line) => (
-          <EventLine key={line.entry.seq} line={line} inspect={() => inspect(line.entry.run)} />
+          <EventLine key={line.entry.seq} line={line} busy={busy} inspect={() => inspect(line.entry.run)} />
         ))}
         {busy && (
           <div className="typing">
