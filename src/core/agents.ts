@@ -6,9 +6,17 @@ import { readFile } from "./files.ts"
 import { uid } from "./store.ts"
 
 export type Snapshot = Record<string, string | null>
+export interface NativeSession {
+  id: string
+  identity?: string
+  lastSeq?: number
+}
 export interface Cursor {
   thread?: string
   identity?: string
+  sessions?: Record<string, NativeSession>
+  activeAccount?: string
+  partial?: string
   baseline?: Snapshot
   changes?: Change[]
   groups?: string[]
@@ -41,9 +49,11 @@ export interface AgentTask {
 
 export class Stop extends Error {
   state: string
-  constructor(state: string, message: string) {
+  resumeAt?: number
+  constructor(state: string, message: string, resumeAt?: number) {
     super(message)
     this.state = state
+    this.resumeAt = resumeAt
   }
 }
 const failures: Record<string, [string, string]> = {

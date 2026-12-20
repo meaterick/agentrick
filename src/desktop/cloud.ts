@@ -106,7 +106,10 @@ export class CloudProfiles {
     )
     return account
   }
-  private profilePath(account: WebAccount, kind: "browser-profiles" | "codex" = "browser-profiles") {
+  private profilePath(
+    account: WebAccount,
+    kind: "browser-profiles" | "codex" | "claude" | "gemini" = "browser-profiles",
+  ) {
     // The app's data directory cannot be approved as a workflow resource.
     const parent = path.join(this.local.data, kind)
     if (!existsSync(parent)) mkdirSync(parent, { mode: 0o700 })
@@ -140,9 +143,14 @@ export class CloudProfiles {
   async remove(id: string) {
     const account = this.get(id)
     if (!(await this.host.confirmDelete(account.name))) return false
-    if (account.provider === "codex") await this.host.disconnect?.(id)
+    if (account.provider === "codex" || account.provider === "claude" || account.provider === "gemini") {
+      await this.host.disconnect?.(id).catch(() => {})
+    }
     const folder = this.profilePath(account)
-    const cli = account.provider === "codex" ? this.profilePath(account, "codex") : null
+    const cli =
+      account.provider === "codex" || account.provider === "claude" || account.provider === "gemini"
+        ? this.profilePath(account, account.provider)
+        : null
     try {
       // Only the generated, validated profile is eligible for removal.
       rmSync(folder, { recursive: true, force: true })
@@ -152,11 +160,12 @@ export class CloudProfiles {
     }
     this.local.store.transaction(() => {
       for (const session of this.local.store.list("sessions")) {
-        if (session.cloudAccount !== id && !session.cloudLinks?.[id]) continue
+        if (session.cloudAccount !== id && session.activeAccount !== id && !session.cloudLinks?.[id]) continue
         if (session.cloudAccount === id) {
           delete session.cloudAccount
           delete session.direct
         }
+        if (session.activeAccount === id) delete session.activeAccount
         delete session.cloudLinks?.[id]
         this.local.store.put("sessions", session)
       }
@@ -181,12 +190,26 @@ export class CloudProfiles {
   select(sessionId: string, id: string | null, direct = false) {
     const session = this.checkedSession(sessionId)
     delete session.direct
+    delete session.autoSwitch
+    delete session.activeAccount
     if (direct) {
       check(id && this.cloudAccount(id).provider === "codex", "직접 연결을 지원하지 않습니다.")
       session.direct = true
     }
     if (id === null) delete session.cloudAccount
     else session.cloudAccount = this.cloudAccount(id).id
+    this.local.store.put("sessions", session)
+  }
+  selectAutoSwitch(sessionId: string, enabled: boolean) {
+    const session = this.checkedSession(sessionId)
+    delete session.direct
+    delete session.cloudAccount
+    if (enabled) {
+      session.autoSwitch = true
+    } else {
+      delete session.autoSwitch
+      delete session.activeAccount
+    }
     this.local.store.put("sessions", session)
   }
   private selected(sessionId: string, id: string) {
@@ -227,6 +250,19 @@ export class CloudProfiles {
         provider: providers[account.provider].name,
         alias: account.name,
       })
+    })
+  }
+  async handoffWeb(sessionId: string, id: string, value: string) {
+    const session = this.local.store.get("sessions", sessionId)
+    const account = this.cloudAccount(id)
+    const prompt = clean(value.trim())
+    const link = session.cloudLinks?.[id]
+    await this.open(account, link ? taskLink(account.provider, link) : providers[account.provider].login)
+    this.host.copy(prompt)
+    this.local.store.append({ session: sessionId, id: uid() }, "cloud_draft", {
+      text: prompt,
+      provider: providers[account.provider].name,
+      alias: account.name,
     })
   }
 }

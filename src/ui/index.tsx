@@ -49,10 +49,22 @@ import "@xyflow/react/dist/style.css"
 import "./styles.css"
 import "./session.css"
 
+function formatCountdown(resumeAt: number, nowSec: number) {
+  const diff = Math.max(0, Math.ceil(resumeAt - nowSec))
+  if (diff <= 0) return "곧 자동 재개"
+  const hours = Math.floor(diff / 3600)
+  const mins = Math.floor((diff % 3600) / 60)
+  const secs = diff % 60
+  if (hours > 0) return `${hours}시간 ${mins}분 남음`
+  if (mins > 0) return `${mins}분 ${secs}초 남음`
+  return `${secs}초 남음`
+}
+
 function App() {
   const [overview, setOverview] = useState<Overview>()
   const [conversation, setConversation] = useState<Conversation>()
   const [panel, setPanel] = useState<Panel>()
+  const [accountsTab, setAccountsTab] = useState<"auto">()
   const [version, setVersion] = useState("")
   const [editor, setEditor] = useState(false)
   const [dark, setDark] = useState(() => localStorage.getItem("terminal-theme") !== "light")
@@ -68,12 +80,17 @@ function App() {
   const [error, setError] = useState("")
   const [sending, setSending] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
   const search = useRef<HTMLInputElement>(null)
   const prompt = useRef<HTMLTextAreaElement>(null)
   const [revision, setRevision] = useState(0)
   const sessionId = overview?.selected
   const session = overview?.sessions.find((s) => s.id === sessionId)
-  const account = overview?.accounts.find((a) => a.id === session?.cloudAccount)
+  const autoSwitch = !!session?.autoSwitch
+  const account = autoSwitch ? undefined : overview?.accounts.find((a) => a.id === session?.cloudAccount)
+  const activeAutoAccount = autoSwitch
+    ? overview?.accounts.find((a) => a.id === session?.activeAccount)
+    : undefined
   const web = account && !session?.direct
   const link = account && session?.cloudLinks?.[account.id]
   const resource = overview?.resources.find((item) => item.id === session?.resource)
@@ -87,6 +104,10 @@ function App() {
   const text = sessionId ? (drafts[sessionId] ?? "") : ""
   const cursor = useRef(0)
   const recall = useRef(0)
+  const openAccounts = useCallback((tab?: "auto") => {
+    setAccountsTab(tab)
+    setPanel("accounts")
+  }, [])
   const refresh = useCallback(async () => {
     const next = await call("overview")
     setOverview(next)
@@ -107,6 +128,13 @@ function App() {
       setVersion(await call("version"))
     })
   }, [refresh, attempt])
+
+  useEffect(() => {
+    if (!paused?.resumeAt) return
+    setNowSec(Math.floor(Date.now() / 1000))
+    const timer = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000)
+    return () => window.clearInterval(timer)
+  }, [paused?.resumeAt])
 
   useEffect(() => {
     if (!sessionId) return
@@ -134,6 +162,7 @@ function App() {
         }))
         if (next.events.length === 500) wait = 5
         else if (next.runs.some((r) => active.has(r.state))) wait = 85
+        else if (next.runs.some((r) => r.state === "waiting" && r.resumeAt)) wait = 1000
         else return
       } catch (e) {
         if (!stopped) {
@@ -198,9 +227,10 @@ function App() {
     void attempt(refresh)
   }
   const commands: Record<string, [string, () => void]> = {
-    "/login": ["계정 연결", () => setPanel("accounts")],
-    "/model": ["실행 프로필 선택", () => setPanel(account ? "accounts" : "profiles")],
-    "/usage": ["사용량과 구독 정보", () => setPanel("accounts")],
+    "/login": ["계정 연결", () => openAccounts()],
+    "/auto": ["통합 자동 전환 설정", () => openAccounts("auto")],
+    "/model": ["실행 프로필 선택", () => (account || autoSwitch ? openAccounts(autoSwitch ? "auto" : undefined) : setPanel("profiles"))],
+    "/usage": ["사용량과 구독 정보", () => openAccounts(autoSwitch ? "auto" : undefined)],
     "/new": ["새 세션", () => void newSession()],
     "/clear": ["새 세션에서 시작", () => void newSession()],
     "/resume": [
@@ -328,6 +358,10 @@ function App() {
   const folderName = resource?.id === "demo" ? "예제 프로젝트" : resource?.name
   const model = catalog[session.profiles.order[0]]?.name ?? session.profiles.order[0]
   const accountById = new Map(overview.accounts.map((item) => [item.id, item]))
+  const linkedAccounts = overview.failover.order
+    .map((id) => accountById.get(id))
+    .filter((item): item is NonNullable<typeof item> => !!item)
+  const webHandoffAccount = overview.accounts.find((a) => providers[a.provider].cloud)
   const filtered = overview.sessions.filter((s) => s.name.toLowerCase().includes(query.toLowerCase()))
   const selectExample = async () => {
     const nextProfile = { ...session.profiles, order: ["mock-a", "mock-shared", "mock-b"] }
@@ -388,7 +422,7 @@ function App() {
           <IconButton
             icon={Settings2}
             title="실행 프로필"
-            click={() => setPanel(account ? "accounts" : "profiles")}
+            click={() => (account || autoSwitch ? openAccounts(autoSwitch ? "auto" : undefined) : setPanel("profiles"))}
           />
         </div>
       </div>
@@ -402,7 +436,7 @@ function App() {
             워크플로
             <ChevronRight />
           </button>
-          <button className="provider-button" onClick={() => setPanel("accounts")}>
+          <button className="provider-button" onClick={() => openAccounts()}>
             <Cloud />
             계정 및 클라우드
             <ChevronRight />
@@ -430,7 +464,9 @@ function App() {
                 className={!editor && item.id === sessionId ? "chosen" : ""}
                 onClick={() => showSession(item.id)}
               >
-                {item.cloudAccount && accountById.has(item.cloudAccount) ? (
+                {item.autoSwitch ? (
+                  <ArrowRightLeft />
+                ) : item.cloudAccount && accountById.has(item.cloudAccount) ? (
                   <ServiceMark provider={accountById.get(item.cloudAccount)!.provider} />
                 ) : (
                   <MessageSquare />
@@ -442,10 +478,32 @@ function App() {
             {!filtered.length && <p>일치하는 세션이 없습니다.</p>}
           </nav>
           <div className="side-footer">
-            <button onClick={() => setPanel("accounts")}>
-              {account ? <ServiceMark provider={account.provider} /> : <Terminal />}
-              <span>{account ? account.name : "로컬 PC"}</span>
-              <small>{web ? "공식 웹" : session.direct ? "Codex" : "오프라인"}</small>
+            <button onClick={() => openAccounts(autoSwitch ? "auto" : undefined)}>
+              {autoSwitch ? (
+                <ArrowRightLeft />
+              ) : account ? (
+                <ServiceMark provider={account.provider} />
+              ) : (
+                <Terminal />
+              )}
+              <span>
+                {autoSwitch
+                  ? activeAutoAccount
+                    ? `${providers[activeAutoAccount.provider].name} · ${activeAutoAccount.name}`
+                    : "자동 전환 연동"
+                  : account
+                    ? account.name
+                    : "로컬 PC"}
+              </span>
+              <small>
+                {autoSwitch
+                  ? `연동 ${linkedAccounts.length}개`
+                  : web
+                    ? "공식 웹"
+                    : session.direct
+                      ? "Codex"
+                      : "오프라인"}
+              </small>
             </button>
             <button onClick={() => setPanel("updates")}>
               <RefreshCw />
@@ -471,18 +529,27 @@ function App() {
                       Agentrick <small>v{version}</small>
                     </h1>
                     <p>
-                      {account
-                        ? (session.direct ? "Codex" : providers[account.provider].service) +
-                          " · " +
-                          account.name
-                        : "로컬 PC · " + model}{" "}
+                      {autoSwitch
+                        ? "통합 자동 전환 · " +
+                          (linkedAccounts.length
+                            ? linkedAccounts
+                                .map((a) => `${providers[a.provider].name}(${a.name})`)
+                                .join(" → ")
+                            : "연동 계정 없음")
+                        : account
+                          ? (session.direct ? "Codex" : providers[account.provider].service) +
+                            " · " +
+                            account.name
+                          : "로컬 PC · " + model}{" "}
                     </p>
                     <p>
-                      {web
-                        ? "공식 클라우드 환경에서 작업합니다."
-                        : session.direct
-                          ? "구독 한도를 확인한 후 대화를 시작합니다."
-                          : folderName + "  /  " + session.files.join(", ")}
+                      {autoSwitch
+                        ? "한 계정의 사용량이 다 되면 다음 AI 계정으로 문맥을 자동 인계해 작업을 계속합니다."
+                        : web
+                          ? "공식 클라우드 환경에서 작업합니다."
+                          : session.direct
+                            ? "구독 한도를 확인한 후 대화를 시작합니다."
+                            : folderName + "  /  " + session.files.join(", ")}
                     </p>
                   </div>
                 </div>
@@ -494,10 +561,30 @@ function App() {
                 </button>
               )}
               {!busy && !confirmWrite && paused && (
-                <button className="notice" onClick={() => control(paused.id, "resume")}>
-                  {paused.state === "waiting" ? "한도 대기" : "일시정지"} · {paused.name.slice(0, 26)}{" "}
-                  <b>재개</b>
-                </button>
+                <div className="notice-row">
+                  <button className="notice" onClick={() => control(paused.id, "resume")}>
+                    {paused.state === "waiting" && paused.resumeAt
+                      ? `한도 대기 · ${
+                          overview.failover.autoResume ? "자동 재개" : "갱신 예정"
+                        } (${formatCountdown(paused.resumeAt, nowSec)})`
+                      : `${paused.state === "waiting" ? "한도 대기" : "일시정지"} · ${paused.name.slice(0, 26)}`}{" "}
+                    <b>지금 재개</b>
+                  </button>
+                  {paused.state === "waiting" && autoSwitch && webHandoffAccount && (
+                    <button
+                      className="secondary web-handoff-btn"
+                      onClick={() =>
+                        void attempt(async () => {
+                          await call("handoff_web", session.id, webHandoffAccount.id)
+                          await refresh()
+                        })
+                      }
+                    >
+                      <ExternalLink />
+                      {providers[webHandoffAccount.provider].name} 웹으로 이어가기
+                    </button>
+                  )}
+                </div>
               )}
               {!!options.length && (
                 <div className="slash-list">
@@ -541,13 +628,15 @@ function App() {
                   maxLength={16000}
                   value={text}
                   placeholder={
-                    web
-                      ? "공식 서비스에서 보낼 요청을 입력하세요…"
-                      : session.direct
-                        ? "Codex에 요청하세요. 선택한 계정의 구독 한도를 사용합니다."
-                        : empty
-                          ? "작업을 입력하거나 / 를 눌러 명령어를 확인하세요"
-                          : "이어서 작업을 요청하세요…"
+                    autoSwitch
+                      ? "요청을 입력하세요. 사용량이 다 되면 연동된 다음 AI 계정으로 자동 전환합니다."
+                      : web
+                        ? "공식 서비스에서 보낼 요청을 입력하세요…"
+                        : session.direct
+                          ? "Codex에 요청하세요. 선택한 계정의 구독 한도를 사용합니다."
+                          : empty
+                            ? "작업을 입력하거나 / 를 눌러 명령어를 확인하세요"
+                            : "이어서 작업을 요청하세요…"
                   }
                   onChange={(e) => {
                     setHelp(false)
@@ -556,9 +645,41 @@ function App() {
                   onKeyDown={onInput}
                 />
                 <div className="composer-tools">
-                  {account ? (
+                  {autoSwitch ? (
                     <>
-                      <button className="account-choice" onClick={() => setPanel("accounts")}>
+                      <button className="account-choice chain-pills" onClick={() => openAccounts("auto")}>
+                        <ArrowRightLeft />
+                        {linkedAccounts.length ? (
+                          <>
+                            {linkedAccounts.slice(0, 3).map((item) => (
+                              <ServiceMark key={item.id} provider={item.provider} />
+                            ))}
+                            <span>
+                              {activeAutoAccount
+                                ? `${providers[activeAutoAccount.provider].name} 사용 중`
+                                : `자동 전환 (${linkedAccounts.length})`}
+                            </span>
+                          </>
+                        ) : (
+                          <span>연동 계정 설정</span>
+                        )}
+                        <ChevronDown />
+                      </button>
+                      {overview.failover.includeFiles && (
+                        <>
+                          <span className="divider" />
+                          <button title="인계할 작업 폴더와 파일" onClick={() => setPanel("files")}>
+                            <Folder />
+                            {folderName} ({session.files.length})
+                            <ChevronDown />
+                          </button>
+                        </>
+                      )}
+                      <span className="spacer" />
+                    </>
+                  ) : account ? (
+                    <>
+                      <button className="account-choice" onClick={() => openAccounts()}>
                         <ServiceMark provider={account.provider} />
                         {providers[account.provider].name} · {account.name}
                         <ChevronDown />
@@ -641,9 +762,13 @@ function App() {
                   )}
                 </div>
               </div>
-              {empty && !account && (
+              {empty && !account && !autoSwitch && (
                 <div className="quick">
-                  <button onClick={() => setPanel("accounts")}>
+                  <button onClick={() => openAccounts("auto")}>
+                    <ArrowRightLeft />
+                    AI 자동 전환 연동
+                  </button>
+                  <button onClick={() => openAccounts()}>
                     <Cloud />
                     계정 연결
                   </button>
@@ -668,7 +793,7 @@ function App() {
               )}
             </div>
             <footer className="context">
-              {account ? (
+              {account || autoSwitch ? (
                 <button
                   onClick={() =>
                     attempt(async () => {
@@ -733,9 +858,14 @@ function App() {
       {panel === "accounts" ? (
         <Accounts
           accounts={overview.accounts}
+          failover={overview.failover}
           session={session}
+          initialTab={accountsTab}
           busy={busy || !!confirmWrite}
-          close={() => setPanel(undefined)}
+          close={() => {
+            setAccountsTab(undefined)
+            setPanel(undefined)
+          }}
           refresh={refresh}
         />
       ) : panel === "submit" ? (
@@ -765,7 +895,7 @@ function App() {
             version={version}
             workflow={flow}
             close={() => setPanel(undefined)}
-            accounts={() => setPanel("accounts")}
+            accounts={() => openAccounts()}
             refresh={refresh}
             started={started}
           />

@@ -3,13 +3,30 @@ import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync } from "node:fs"
 import path from "node:path"
 import type { Entry, Folder, Session, Workflow } from "../shared/model.ts"
-import type { WebAccount } from "../shared/cloud.ts"
+import type { FailoverConfig, Provider, Subscription, WebAccount } from "../shared/cloud.ts"
 import type { Job } from "./engine.ts"
 import { check } from "../shared/safety.ts"
 
+export interface CooldownRecord {
+  id: string
+  provider: Provider
+  until: number
+  reason: string
+  identity?: string
+  updatedAt: number
+}
+export interface QuotaRecord {
+  id: string
+  status: Subscription
+  identity?: string
+  updatedAt: number
+}
 type Records = {
   accounts: WebAccount
   approvals: { id: string; identity: string }
+  failover: { id: "default" } & FailoverConfig
+  cooldowns: CooldownRecord
+  quotas: QuotaRecord
   sessions: Session
   resources: Folder
   workflows: Workflow
@@ -80,6 +97,13 @@ export class Store {
     check(row, `${kind} 항목을 찾을 수 없습니다.`)
     return JSON.parse(String(row.body))
   }
+  find<K extends keyof Records>(kind: K, id: string): Records[K] | undefined {
+    const row = this.db.prepare("SELECT body FROM records WHERE kind=? AND id=?").get(kind, id)
+    return row ? (JSON.parse(String(row.body)) as Records[K]) : undefined
+  }
+  remove<K extends keyof Records>(kind: K, id: string) {
+    this.db.prepare("DELETE FROM records WHERE kind=? AND id=?").run(kind, id)
+  }
   list<K extends keyof Records>(kind: K): Records[K][] {
     return this.db
       .prepare("SELECT body FROM records WHERE kind=? ORDER BY updated DESC,rowid DESC")
@@ -114,9 +138,24 @@ export class Store {
       .all()
       .map((row) => JSON.parse(String(row.body)))
   }
+  waitingAutoResume(): Job[] {
+    return this.db
+      .prepare(
+        `SELECT body FROM records WHERE kind='runs' AND
+      json_extract(body,'$.state')='waiting' AND json_extract(body,'$.resumeAt') IS NOT NULL`,
+      )
+      .all()
+      .map((row) => JSON.parse(String(row.body)))
+  }
   deleteAccount(id: string) {
     this.db.prepare("DELETE FROM records WHERE kind='approvals' AND id=?").run(id)
+    this.db.prepare("DELETE FROM records WHERE kind='cooldowns' AND id=?").run(id)
+    this.db.prepare("DELETE FROM records WHERE kind='quotas' AND id=?").run(id)
     this.db.prepare("DELETE FROM records WHERE kind='accounts' AND id=?").run(id)
+    const config = this.find("failover", "default")
+    if (config && config.order.includes(id)) {
+      this.put("failover", { ...config, order: config.order.filter((item) => item !== id) })
+    }
   }
   append(job: Pick<Job, "id" | "session">, kind: string, body: Entry["body"]) {
     this.db
@@ -131,6 +170,25 @@ export class Store {
       )
       .all(session, after)
     return rows.map((row) => ({ ...row, body: JSON.parse(String(row.body)) }) as Entry)
+  }
+  latestSeq(session: string): number {
+    const row = this.db.prepare("SELECT MAX(seq) AS seq FROM events WHERE session=?").get(session) as
+      | { seq: number | null }
+      | undefined
+    return row?.seq ?? 0
+  }
+  transcript(session: string, afterSeq = 0, limit = 80): Entry[] {
+    const rows = this.db
+      .prepare(
+        `SELECT seq,run,kind,body,stamp FROM events
+      WHERE session=? AND seq>? AND kind IN ('user','result')
+      ORDER BY seq DESC LIMIT ?`,
+      )
+      .all(session, afterSeq, limit)
+    return rows
+      .reverse()
+      .map((row) => ({ ...row, body: JSON.parse(String(row.body)) }) as Entry)
+      .filter((entry) => entry.kind === "user" || entry.body.node === "message")
   }
   history(session: string, kind: string): Entry["body"][] {
     return this.db

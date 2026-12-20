@@ -33,6 +33,7 @@ export class Runtime implements Operations {
     try {
       this.data = realpathSync.native(this.data)
       this.engine = new Engine(this.store, slots)
+      this.engine.shouldAutoResume = () => !this.remote && this.failoverConfig().autoResume
       this.store.transaction(() => {
         if (!this.store.list("resources").length) {
           const root = path.join(this.data, "project")
@@ -57,6 +58,23 @@ export class Runtime implements Operations {
       throw err
     }
   }
+  failoverConfig() {
+    if (this.remote) return { enabled: false, order: [], autoResume: false, includeFiles: false }
+    const saved = this.store.find("failover", "default")
+    const valid = new Set(
+      this.store
+        .list("accounts")
+        .filter((a) => a.provider !== "command")
+        .map((a) => a.id),
+    )
+    const order = (saved?.order ?? []).filter((id, i, arr) => valid.has(id) && arr.indexOf(id) === i)
+    return {
+      enabled: saved?.enabled ?? true,
+      order,
+      autoResume: saved?.autoResume ?? true,
+      includeFiles: saved?.includeFiles ?? false,
+    }
+  }
   private createSession(previous?: Session) {
     const session: Session = {
       id: uid(),
@@ -65,8 +83,10 @@ export class Runtime implements Operations {
       files: ["sample.txt"],
       profiles: structuredClone(defaults),
     }
-    // Reuse the visible provider, never a previous thread or cloud task.
-    if (!this.remote && previous?.cloudAccount) {
+    // Reuse the visible provider or auto-switch mode, never a previous thread or cloud task.
+    if (!this.remote && previous?.autoSwitch) {
+      session.autoSwitch = true
+    } else if (!this.remote && previous?.cloudAccount) {
       session.cloudAccount = previous.cloudAccount
       if (previous.direct) session.direct = true
     }
@@ -90,6 +110,7 @@ export class Runtime implements Operations {
       selected: this.store.get("settings", "desktop").session,
       sessions: this.store.list("sessions"),
       accounts: this.remote ? [] : this.store.list("accounts"),
+      failover: this.failoverConfig(),
       catalog,
       remote: this.remote,
       workflows: this.store.list("workflows").map(({ id, graph }) => ({ id, name: graph.name })),
@@ -197,14 +218,43 @@ export class Runtime implements Operations {
     )
     const prompt = clean(redact(request.trim()))
     const session = this.store.get("sessions", id)
-    check(
-      !session.cloudAccount || (session.direct && !this.remote && this.engine.direct),
-      "공식 클라우드 요청은 웹에서 전송하세요.",
-    )
+    if (session.autoSwitch) {
+      check(!this.remote && this.engine.direct, "자동 전환 연동은 데스크톱에서 실행하세요.")
+      check(
+        this.failoverConfig().order.length > 0,
+        "자동 전환에 연동된 계정이 없습니다. 계정 및 클라우드에서 계정을 연결하세요.",
+      )
+    } else {
+      check(
+        !session.cloudAccount || (session.direct && !this.remote && this.engine.direct),
+        "공식 클라우드 요청은 웹에서 전송하세요.",
+      )
+    }
     const resource = this.store.get("resources", session.resource)
     const job = this.job(session, "chat", prompt.slice(0, 60), ["message"], { session: resource })
     job.prompt = prompt
-    if (session.direct) {
+    if (session.autoSwitch) {
+      const failover = this.failoverConfig()
+      job.autoSwitch = true
+      job.files = failover.includeFiles ? session.files : []
+      const sessions: NonNullable<Job["steps"]["message"]["cursor"]["sessions"]> = {}
+      const pastRuns = this.store.runs(id)
+      // Traverse oldest -> newest so each account keeps its latest native session binding.
+      for (const past of [...pastRuns].reverse()) {
+        const pastSessions = past.steps.message?.cursor?.sessions
+        if (pastSessions) Object.assign(sessions, structuredClone(pastSessions))
+        if (past.subscription && past.steps.message?.cursor?.thread) {
+          sessions[past.subscription] = {
+            id: past.steps.message.cursor.thread,
+            identity: past.steps.message.cursor.identity,
+          }
+        }
+      }
+      const cursor = job.steps.message.cursor
+      if (Object.keys(sessions).length) cursor.sessions = sessions
+      cursor.activeAccount =
+        session.activeAccount ?? pastRuns.find((r) => r.autoSwitch && r.activeAccount)?.activeAccount
+    } else if (session.direct) {
       check(
         session.cloudAccount && this.store.get("accounts", session.cloudAccount).provider === "codex",
         "Codex 계정을 확인하세요.",
@@ -223,6 +273,8 @@ export class Runtime implements Operations {
     // Keep the working fallback for follow-ups, but take a fresh snapshot on each turn.
     const last = this.store.lastChat(id)
     if (
+      !session.autoSwitch &&
+      !session.direct &&
       last?.state === "complete" &&
       last.resources.session?.id === session.resource &&
       JSON.stringify(last.files) === JSON.stringify(session.files) &&
@@ -238,7 +290,7 @@ export class Runtime implements Operations {
   }
   start_workflow(sessionId: string, id: string, values: Values) {
     const session = this.store.get("sessions", sessionId)
-    check(!session.cloudAccount, "워크플로를 실행하려면 로컬 PC로 전환하세요.")
+    check(!session.cloudAccount && !session.autoSwitch, "워크플로를 실행하려면 로컬 PC로 전환하세요.")
     const { graph, links, revision, node_profiles } = this.workflow(id)
     const { byId } = validate(graph)
     const resources = this.resolve(graph, links, true)

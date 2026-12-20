@@ -19,6 +19,7 @@ import { Store, uid } from "./store.ts"
 type ExecutionStep = Step & { cursor: Cursor; request?: string }
 export type Job = Omit<Run, "resources" | "steps"> & {
   subscription?: string
+  autoSwitch?: boolean
   session: string
   resources: Record<string, Folder>
   files: string[]
@@ -33,7 +34,19 @@ export function initialStep(): ExecutionStep {
 }
 
 export function publicRun(job: Job): Run {
-  const { id, state, name, type, profiles, revision, node_profiles, inputs } = job
+  const {
+    id,
+    state,
+    name,
+    type,
+    profiles,
+    revision,
+    node_profiles,
+    inputs,
+    resumeAt,
+    activeAccount,
+    activeProvider,
+  } = job
   const resources = Object.fromEntries(
     Object.entries(job.resources).map(([key, resource]) => [key, resource.id]),
   )
@@ -43,7 +56,21 @@ export function publicRun(job: Job): Run {
       return [key, { state, outputs, effect, attempts }]
     }),
   )
-  return { id, state, name, type, profiles, revision, node_profiles, inputs, resources, steps }
+  return {
+    id,
+    state,
+    name,
+    type,
+    profiles,
+    revision,
+    node_profiles,
+    inputs,
+    resumeAt,
+    activeAccount,
+    activeProvider,
+    resources,
+    steps,
+  }
 }
 
 interface Scheduled {
@@ -53,6 +80,7 @@ interface Scheduled {
 }
 const settled = new Set(["complete", "skipped", "cancelled"])
 const cancellable = new Set(["pending", "running", "paused", "waiting"])
+const MAX_TIMER_MS = 2_147_483_647
 
 function cancelRemaining(job: Job) {
   for (const step of Object.values(job.steps)) {
@@ -68,9 +96,11 @@ export class Engine {
     save: () => void,
     event: (kind: string, body: Entry["body"]) => void,
   ) => Promise<string>
+  shouldAutoResume?: () => boolean
   private jobs = new Map<string, Scheduled>()
   private busy = new Set<Promise<void>>()
   private writers = new Set<string>()
+  private timers = new Map<string, ReturnType<typeof setTimeout>>()
   private slots: number
   private closing = false
 
@@ -89,6 +119,60 @@ export class Engine {
       const attention = Object.values(job.steps).some((step) => step.effect || step.state === "uncertain")
       job.state = attention ? "attention" : job.state === "cancelling" ? "cancelled" : "paused"
       this.save(job, "status", { state: job.state, message: "워커 재시작 후 복구" })
+    }
+    queueMicrotask(() => {
+      if (!this.closing) this.syncAutoResume()
+    })
+  }
+
+  private clearTimer(id: string) {
+    const timer = this.timers.get(id)
+    if (!timer) return
+    clearTimeout(timer)
+    this.timers.delete(id)
+  }
+
+  private scheduleResume(job: Job) {
+    this.clearTimer(job.id)
+    if (this.closing || job.state !== "waiting" || !job.resumeAt) return
+    if (this.shouldAutoResume && !this.shouldAutoResume()) return
+    const targetAt = job.resumeAt
+    const remainingMs = Math.max(50, Math.ceil(targetAt * 1000 - Date.now()) + 20)
+    const delayMs = Math.min(MAX_TIMER_MS, remainingMs)
+    const timer = setTimeout(() => {
+      this.timers.delete(job.id)
+      if (this.closing) return
+      if (this.shouldAutoResume && !this.shouldAutoResume()) return
+      const latest = this.store.find("runs", job.id)
+      if (!latest || latest.state !== "waiting" || latest.resumeAt !== targetAt) return
+      if (Date.now() < targetAt * 1000) {
+        this.scheduleResume(latest)
+        return
+      }
+      if (
+        this.store
+          .runs(latest.session)
+          .some((r) => r.id !== latest.id && (active.has(r.state) || r.state === "attention"))
+      ) {
+        return
+      }
+      try {
+        this.store.append(latest, "auto_resume", { resumeAt: targetAt })
+        this.control(latest.id, "resume")
+      } catch {
+        // Ignore if session became busy or job state changed concurrently.
+      }
+    }, delayMs)
+    this.timers.set(job.id, timer)
+  }
+
+  syncAutoResume() {
+    for (const id of [...this.timers.keys()]) this.clearTimer(id)
+    if (this.closing) return
+    if (this.shouldAutoResume && !this.shouldAutoResume()) return
+    for (const job of this.store.waitingAutoResume()) {
+      if ((job.subscription || job.autoSwitch) && !this.direct) continue
+      this.scheduleResume(job)
     }
   }
 
@@ -121,6 +205,8 @@ export class Engine {
   }
 
   private launch(job: Job) {
+    this.clearTimer(job.id)
+    delete job.resumeAt
     const plan = job.graph ? validate(job.graph) : undefined
     job.state = "running"
     this.save(job, "status", { state: "running" })
@@ -139,6 +225,8 @@ export class Engine {
       job.state = "pausing"
     } else if (action === "cancel") {
       check(active.has(state) || ["paused", "waiting", "failed"].includes(state), "취소할 실행이 없습니다.")
+      this.clearTimer(id)
+      delete job.resumeAt
       if (running) {
         job.state = "cancelling"
         for (const controller of running.running.values())
@@ -150,6 +238,8 @@ export class Engine {
     } else if (action === "resume") {
       check(["paused", "waiting"].includes(state), "대기 중인 실행만 재개할 수 있습니다.")
       this.checkSession(job)
+      this.clearTimer(id)
+      delete job.resumeAt
       for (const step of Object.values(job.steps)) {
         if (step.state !== "waiting" && step.state !== "paused") continue
         if (step.state === "waiting") this.renew(step)
@@ -288,8 +378,13 @@ export class Engine {
       else if (states.includes("failed")) job.state = "failed"
       else if (states.includes("waiting")) job.state = "waiting"
       else job.state = "paused"
+      if (job.state !== "waiting") {
+        delete job.resumeAt
+        this.clearTimer(job.id)
+      }
       this.jobs.delete(job.id)
-      this.save(job, "status", { state: job.state })
+      this.save(job, "status", job.resumeAt ? { state: job.state, resumeAt: job.resumeAt } : { state: job.state })
+      if (job.state === "waiting" && job.resumeAt) this.scheduleResume(job)
     }
   }
 
@@ -346,7 +441,7 @@ export class Engine {
       }
       const resource = node?.resource && job.resources[node.resource]
       const file = String(values.path)
-      if (job.subscription) {
+      if (job.subscription || job.autoSwitch) {
         check(!node && this.direct, "구독 프로필을 사용할 수 없습니다.")
         step.outputs = {
           text: await this.direct(
@@ -412,10 +507,20 @@ export class Engine {
             })
           }
         }
+      delete job.resumeAt
       step.state = node?.delegate ? "delegated" : "complete"
       step.effect = null
       attempt.state = step.state
-      this.save(job, "result", { node: key, state: step.state, ...step.outputs })
+      this.save(job, "result", {
+        node: key,
+        state: step.state,
+        ...(job.activeProvider ? { provider: job.activeProvider, accountId: job.activeAccount } : {}),
+        ...step.outputs,
+      })
+      if (job.activeAccount && step.cursor.sessions?.[job.activeAccount]) {
+        step.cursor.sessions[job.activeAccount].lastSeq = this.store.latestSeq(job.session)
+        this.store.put("runs", job)
+      }
     } catch (err) {
       delete step.request
       const status = err instanceof Stop ? err.state : "failure"
@@ -425,7 +530,15 @@ export class Engine {
         : ["waiting", "paused", "cancelled"].includes(status)
           ? status
           : "failed"
-      this.save(job, "node", { node: key, state: status, message: errorText(err), attempt: attempt.id })
+      if (err instanceof Stop && status === "waiting" && err.resumeAt) job.resumeAt = err.resumeAt
+      else delete job.resumeAt
+      this.save(job, "node", {
+        node: key,
+        state: status,
+        message: errorText(err),
+        attempt: attempt.id,
+        ...(job.resumeAt ? { resumeAt: job.resumeAt } : {}),
+      })
     }
   }
 
@@ -448,6 +561,7 @@ export class Engine {
 
   async close() {
     this.closing = true
+    for (const id of [...this.timers.keys()]) this.clearTimer(id)
     for (const { job, running } of this.jobs.values()) {
       if (job.state === "running") job.state = "pausing"
       for (const controller of running.values()) controller.abort(new Stop("paused", "앱 종료"))

@@ -1,0 +1,663 @@
+import { setTimeout as sleep } from "node:timers/promises"
+import { Stop, type NativeSession } from "../core/agents.ts"
+import type { Engine, Job } from "../core/engine.ts"
+import { readFile } from "../core/files.ts"
+import type { Runtime } from "../core/runtime.ts"
+import { uid, type CooldownRecord } from "../core/store.ts"
+import {
+  providers,
+  type AccountAction,
+  type AccountStatus,
+  type Browser,
+  type FailoverConfig,
+  type Provider,
+  type Subscription,
+  type WebAccount,
+} from "../shared/cloud.ts"
+import { check, errorText } from "../shared/safety.ts"
+import {
+  ClaudeCliAdapter,
+  GeminiCliAdapter,
+  SessionExpiredError,
+  type ProviderAdapter,
+} from "./cli.ts"
+import type { Subscriptions } from "./codex.ts"
+import {
+  buildHandoffPrompt,
+  classifyProviderError,
+  DEFAULT_QUOTA_COOLDOWN_SEC,
+  extractTranscript,
+  formatResetClock,
+  parseResetTime,
+  type FileSnapshot,
+} from "./failover.ts"
+
+const DIRECT_PROVIDERS = new Set<Provider>(["codex", "claude", "gemini"])
+
+export interface RouterOptions {
+  claude?: ProviderAdapter
+  gemini?: ProviderAdapter
+  codexAdapter?: ProviderAdapter
+  defaultBrowser?: () => Browser
+  retryDelayMs?: number
+}
+
+export class ProviderRouter {
+  private runtime: Runtime
+  private codex: Subscriptions
+  private adapters: Partial<Record<Provider, ProviderAdapter>>
+  private active = new Map<string, AbortController>()
+  private defaultBrowser: () => Browser
+  private retryDelayMs: number
+
+  constructor(runtime: Runtime, codex: Subscriptions, opts?: RouterOptions) {
+    this.runtime = runtime
+    this.codex = codex
+    this.adapters = {
+      codex: opts?.codexAdapter ?? codex.asAdapter(),
+      claude: opts?.claude ?? new ClaudeCliAdapter(runtime.store, runtime.data),
+      gemini: opts?.gemini ?? new GeminiCliAdapter(runtime.store, runtime.data),
+    }
+    this.defaultBrowser = opts?.defaultBrowser ?? (() => "edge")
+    this.retryDelayMs = opts?.retryDelayMs ?? 300
+  }
+
+  private get store() {
+    return this.runtime.store
+  }
+
+  getFailover(): FailoverConfig {
+    return this.runtime.failoverConfig()
+  }
+
+  saveFailover(input: FailoverConfig): FailoverConfig {
+    check(
+      input &&
+        typeof input === "object" &&
+        typeof input.enabled === "boolean" &&
+        typeof input.autoResume === "boolean" &&
+        typeof input.includeFiles === "boolean" &&
+        Array.isArray(input.order),
+      "자동 전환 설정을 확인하세요.",
+    )
+    const valid = new Set(
+      this.store
+        .list("accounts")
+        .filter((a) => DIRECT_PROVIDERS.has(a.provider))
+        .map((a) => a.id),
+    )
+    const seen = new Set<string>()
+    const order: string[] = []
+    for (const id of input.order) {
+      check(typeof id === "string" && valid.has(id) && !seen.has(id), "연동 계정 순서를 확인하세요.")
+      seen.add(id)
+      order.push(id)
+    }
+    const config: FailoverConfig = {
+      enabled: input.enabled,
+      order,
+      autoResume: input.autoResume,
+      includeFiles: input.includeFiles,
+    }
+    this.store.put("failover", { id: "default", ...config })
+    this.runtime.engine.syncAutoResume()
+    return config
+  }
+
+  ensureLinked(accountId: string) {
+    const account = this.store.find("accounts", accountId)
+    if (!account || !DIRECT_PROVIDERS.has(account.provider)) return
+    const current = this.getFailover()
+    if (current.order.includes(accountId)) return
+    this.store.put("failover", {
+      id: "default",
+      ...current,
+      order: [...current.order, accountId],
+    })
+  }
+
+  private activeCooldown(accountId: string, nowSec = Math.floor(Date.now() / 1000)): CooldownRecord | undefined {
+    const record = this.store.find("cooldowns", accountId)
+    if (!record) return undefined
+    if (record.until <= nowSec) {
+      this.store.remove("cooldowns", accountId)
+      return undefined
+    }
+    return record
+  }
+
+  clearCooldown(accountId: string) {
+    check(typeof accountId === "string" && /^[a-f0-9]{32}$/.test(accountId), "계정 ID를 확인하세요.")
+    this.store.get("accounts", accountId)
+    this.store.remove("cooldowns", accountId)
+    const cached = this.store.find("quotas", accountId)
+    if (cached) {
+      const next: Subscription = { ...cached.status }
+      delete next.cooldownUntil
+      delete next.cooldownReason
+      this.store.put("quotas", { ...cached, status: next, updatedAt: Date.now() / 1000 })
+    }
+  }
+
+  private saveQuota(accountId: string, status: Subscription, identity?: string) {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const prev = this.store.find("quotas", accountId)
+    const resolvedIdentity = status.signedIn ? (identity || prev?.identity) : undefined
+    if (status.remaining?.includes(0)) {
+      const resets = status.remaining.flatMap((n, i) => (n === 0 && status.resets?.[i] ? [status.resets[i]] : []))
+      const until = resets.length ? Math.max(...resets) : nowSec + DEFAULT_QUOTA_COOLDOWN_SEC
+      const account = this.store.find("accounts", accountId)
+      if (account && until > nowSec) {
+        this.store.put("cooldowns", {
+          id: accountId,
+          provider: account.provider,
+          until,
+          reason: status.reason || "구독 한도 소진",
+          identity: resolvedIdentity,
+          updatedAt: nowSec,
+        })
+      }
+    } else if (status.signedIn && !status.reason) {
+      // A fresh healthy check clears any stale cooldown if provider reports remaining quota.
+      const existing = this.store.find("cooldowns", accountId)
+      if (existing && (status.remaining?.every((n) => n > 0) || existing.until <= nowSec)) {
+        this.store.remove("cooldowns", accountId)
+      }
+    }
+    const cd = this.activeCooldown(accountId, nowSec)
+    const merged: Subscription = {
+      ...status,
+      checkedAt: nowSec,
+      ...(cd ? { cooldownUntil: cd.until, cooldownReason: cd.reason } : {}),
+    }
+    this.store.put("quotas", { id: accountId, status: merged, identity: resolvedIdentity, updatedAt: nowSec })
+    return merged
+  }
+
+  async accountAction(id: string, action: AccountAction): Promise<Subscription> {
+    check(typeof id === "string" && /^[a-f0-9]{32}$/.test(id), "계정 ID를 확인하세요.")
+    const account = this.store.get("accounts", id)
+    check(DIRECT_PROVIDERS.has(account.provider), "이 서비스는 CLI 연동을 지원하지 않습니다.")
+    check(
+      ["login", "status", "logout", "confirm", "revoke", "cancel"].includes(action),
+      "잘못된 계정 작업입니다.",
+    )
+    if (account.provider === "codex") {
+      const result = await this.codex.account(id, action)
+      if (action === "logout" || action === "revoke") this.store.remove("cooldowns", id)
+      const saved = this.saveQuota(id, result, action === "logout" ? "" : this.codex.groupIdentity(id))
+      if ((action === "login" || action === "confirm" || saved.confirmed) && saved.signedIn) {
+        this.ensureLinked(id)
+      }
+      return saved
+    }
+    const adapter = this.adapters[account.provider]!
+    if (action === "cancel") {
+      this.active.get(id)?.abort(new Stop("cancelled", "사용자가 연결을 취소했습니다."))
+      return { signedIn: false, confirmed: false, reason: "연결을 취소했습니다." }
+    }
+    check(!this.active.has(id), "이 계정에서 진행 중인 요청을 먼저 마치세요.")
+    const controller = new AbortController()
+    this.active.set(id, controller)
+    try {
+      if (action === "logout") {
+        this.store.remove("cooldowns", id)
+        const result = await adapter.logout(account, controller.signal)
+        return this.saveQuota(id, result)
+      }
+      if (action === "revoke") {
+        this.store.put("approvals", { id, identity: "" })
+        const { identity, status } = await adapter.inspect(account, controller.signal)
+        status.confirmed = false
+        return this.saveQuota(id, status, identity)
+      }
+      const inspected =
+        action === "login"
+          ? await adapter.login(account, controller.signal)
+          : await adapter.inspect(account, controller.signal)
+      if (action === "confirm") {
+        check(
+          inspected.status.signedIn && !inspected.status.reason && inspected.identity,
+          inspected.status.reason || "계정을 먼저 확인하세요.",
+        )
+        this.store.put("approvals", { id, identity: inspected.identity })
+        inspected.status.confirmed = true
+      }
+      const saved = this.saveQuota(id, inspected.status, inspected.identity)
+      if ((action === "login" || action === "confirm" || saved.confirmed) && saved.signedIn) {
+        this.ensureLinked(id)
+      }
+      return saved
+    } finally {
+      this.active.delete(id)
+    }
+  }
+
+  async detectAccounts(): Promise<WebAccount[]> {
+    const added: WebAccount[] = []
+    const existing = this.store.list("accounts")
+    const browser = this.defaultBrowser()
+    const signal = AbortSignal.timeout(12000)
+
+    // 1. Auto-link any existing confirmed Codex accounts into failover order.
+    for (const acc of existing) {
+      if (acc.provider === "codex") {
+        const hasApproval = this.store.list("approvals").some((a) => a.id === acc.id && a.identity)
+        if (hasApproval) this.ensureLinked(acc.id)
+      }
+    }
+
+    // 2. Detect host-installed Claude Code CLI and Gemini CLI logins.
+    for (const provider of ["claude", "gemini"] as const) {
+      const adapter = this.adapters[provider]
+      if (!adapter?.detectHost) continue
+      const detected = await adapter.detectHost(signal).catch(() => null)
+      if (!detected || !detected.status.signedIn) continue
+      const existingHost = existing.find((a) => a.provider === provider && a.hostCli)
+      if (existingHost) {
+        this.saveQuota(existingHost.id, detected.status, detected.identity)
+        this.ensureLinked(existingHost.id)
+        continue
+      }
+      const baseName = `${providers[provider].name} (로컬 CLI)`
+      const nameTaken = existing.some((a) => a.provider === provider && a.name.toLowerCase() === baseName.toLowerCase())
+      const name = nameTaken ? `${providers[provider].name} CLI ${existing.length + 1}` : baseName
+      const account: WebAccount = { id: uid(), provider, name, browser, hostCli: true }
+      this.store.put("accounts", account)
+      this.saveQuota(account.id, detected.status, detected.identity)
+      this.ensureLinked(account.id)
+      added.push(account)
+      existing.push(account)
+    }
+
+    return added
+  }
+
+  async poolStatus(refresh = false): Promise<AccountStatus[]> {
+    const accounts = this.store.list("accounts").filter((a) => DIRECT_PROVIDERS.has(a.provider))
+    const byId = new Map(accounts.map((a) => [a.id, a]))
+    const config = this.getFailover()
+    const ordered: WebAccount[] = [
+      ...config.order.map((id) => byId.get(id)).filter((a): a is WebAccount => !!a),
+      ...accounts.filter((a) => !config.order.includes(a.id)),
+    ]
+    if (refresh) {
+      await Promise.allSettled(
+        ordered.map(async (account) => {
+          if (this.active.has(account.id)) return
+          const adapter = this.adapters[account.provider]
+          if (!adapter) return
+          try {
+            const { identity, status } = await adapter.inspect(account, AbortSignal.timeout(12000))
+            this.saveQuota(account.id, status, identity)
+          } catch {
+            // Preserve last known status on transient probe error.
+          }
+        }),
+      )
+    }
+    const nowSec = Math.floor(Date.now() / 1000)
+    return ordered.map((account) => {
+      const cached = this.store.find("quotas", account.id)
+      const cd = this.activeCooldown(account.id, nowSec)
+      const base: Subscription = cached?.status ?? {
+        signedIn: false,
+        confirmed: false,
+        reason: "연결 상태를 확인하세요.",
+      }
+      const status: Subscription = {
+        ...base,
+        cooldownUntil: cd?.until,
+        cooldownReason: cd?.reason,
+      }
+      if (!cd) {
+        delete status.cooldownUntil
+        delete status.cooldownReason
+      }
+      const eligible = status.signedIn && status.confirmed && !status.reason && !cd
+      return {
+        ...status,
+        accountId: account.id,
+        provider: account.provider,
+        name: account.name,
+        eligible,
+      }
+    })
+  }
+
+  buildWebHandoff(sessionId: string): string {
+    const events = this.store.transcript(sessionId, 0, 80)
+    const turns = extractTranscript(events)
+    const lastUser = [...turns].reverse().find((t) => t.role === "user")
+    const runs = this.store.runs(sessionId)
+    const waiting = runs.find((r) => r.state === "waiting" || r.state === "failed")
+    const currentPrompt = waiting?.prompt ?? lastUser?.text ?? "이전 대화를 이어서 진행해 주세요."
+    const prior = waiting
+      ? turns.filter((t) => t.seq < (events.find((e) => e.run === waiting.id)?.seq ?? Infinity))
+      : turns
+    return buildHandoffPrompt({
+      mode: "reseed",
+      prompt: currentPrompt,
+      transcript: prior,
+      partial: waiting?.steps.message?.cursor?.partial,
+    }).text
+  }
+
+  close() {
+    for (const controller of this.active.values()) controller.abort(new Stop("paused", "앱 종료"))
+    this.codex.close()
+  }
+
+  private readWorkspaceFiles(job: Job): FileSnapshot[] {
+    if (!job.files.length) return []
+    const folder = job.resources.session
+    if (!folder) return []
+    const snapshots: FileSnapshot[] = []
+    for (const file of job.files) {
+      try {
+        const content = readFile(folder, file, true)
+        if (content != null) snapshots.push({ path: file, content })
+      } catch {
+        // Never leak unreadable or protected files.
+      }
+    }
+    return snapshots
+  }
+
+  direct: NonNullable<Engine["direct"]> = async (job, signal, save, event) => {
+    if (!job.autoSwitch) return this.codex.direct(job, signal, save, event)
+
+    const config = this.getFailover()
+    const accounts = config.order
+      .map((id) => this.store.find("accounts", id))
+      .filter((a): a is WebAccount => !!a && DIRECT_PROVIDERS.has(a.provider))
+    check(accounts.length > 0, "자동 전환에 연동된 계정이 없습니다. 계정 및 클라우드에서 계정을 연결하세요.")
+
+    const cursor = job.steps.message.cursor
+    cursor.sessions ??= {}
+    const exhaustedGroups = new Set<string>()
+    const exhaustedResets: number[] = []
+    const diagnostics: string[] = []
+    const nowSec = Math.floor(Date.now() / 1000)
+
+    const previousAccount = cursor.activeAccount ? this.store.find("accounts", cursor.activeAccount) : undefined
+    let lastFailedLabel = ""
+    let partialText = cursor.partial ?? ""
+
+    const fullTranscript = extractTranscript(this.store.transcript(job.session, 0, 80), job.id)
+    const workspaceFiles = this.readWorkspaceFiles(job)
+
+    for (const account of accounts) {
+      signal.throwIfAborted()
+      const label = `${providers[account.provider].name} · ${account.name}`
+      const cd = this.activeCooldown(account.id, nowSec)
+      if (cd) {
+        exhaustedResets.push(cd.until)
+        if (cd.identity) exhaustedGroups.add(cd.identity)
+        event("profile_skip", {
+          profile: account.provider,
+          accountId: account.id,
+          accountName: account.name,
+          reason: cd.reason,
+          resetsAt: cd.until,
+        })
+        if (!lastFailedLabel) lastFailedLabel = label
+        continue
+      }
+
+      const cached = this.store.find("quotas", account.id)
+      if (cached?.identity && exhaustedGroups.has(cached.identity)) {
+        event("profile_skip", {
+          profile: account.provider,
+          accountId: account.id,
+          accountName: account.name,
+          group: cached.identity,
+          reason: "동일한 계정의 사용 한도가 이미 소진되었습니다.",
+        })
+        continue
+      }
+
+      const adapter = this.adapters[account.provider]
+      if (!adapter) continue
+
+      let savedSession: NativeSession | undefined = cursor.sessions[account.id]
+      const switchingFromOther =
+        !!lastFailedLabel || (!!previousAccount && previousAccount.id !== account.id)
+
+      const maxTempRetries = 1
+      let reseededAfterExpiry = false
+
+      for (let retry = 0; retry <= maxTempRetries; retry++) {
+        signal.throwIfAborted()
+        const useNativeResume = !!savedSession?.id && !partialText && !reseededAfterExpiry
+        const deltaTurns = useNativeResume
+          ? fullTranscript.filter((t) => t.seq > (savedSession!.lastSeq ?? 0))
+          : []
+        const mode: "direct" | "delta" | "reseed" = useNativeResume
+          ? deltaTurns.length > 0 || workspaceFiles.length > 0
+            ? "delta"
+            : "direct"
+          : "reseed"
+
+        const handoff = buildHandoffPrompt({
+          mode,
+          prompt: job.prompt!,
+          transcript: mode === "delta" ? deltaTurns : fullTranscript,
+          partial: partialText || undefined,
+          fromLabel:
+            lastFailedLabel ||
+            (previousAccount && previousAccount.id !== account.id
+              ? `${providers[previousAccount.provider].name} · ${previousAccount.name}`
+              : undefined),
+          toLabel: label,
+          files: workspaceFiles,
+        })
+
+        if (retry === 0 && (switchingFromOther || reseededAfterExpiry) && (mode === "reseed" || mode === "delta")) {
+          event("handoff", {
+            profile: account.provider,
+            accountId: account.id,
+            accountName: account.name,
+            from:
+              lastFailedLabel ||
+              (previousAccount ? `${providers[previousAccount.provider].name} · ${previousAccount.name}` : ""),
+            to: label,
+            mode,
+            historyChars: handoff.historyChars,
+            truncated: handoff.truncated,
+            includedFiles: handoff.includedFiles,
+            hasPartial: !!partialText,
+          })
+        }
+
+        const attemptId = uid()
+        let streamedThisAttempt = ""
+        event("profile", {
+          attempt: attemptId,
+          profile: account.provider,
+          accountId: account.id,
+          accountName: account.name,
+          retry,
+          state: "running",
+        })
+
+        try {
+          const result = await adapter.turn({
+            account,
+            prompt: handoff.text,
+            sessionId: useNativeResume ? savedSession!.id : undefined,
+            expectedIdentity: useNativeResume ? savedSession!.identity : undefined,
+            signal,
+            onDelta: (chunk) => {
+              streamedThisAttempt += chunk
+              event("stream", {
+                profile: account.provider,
+                accountId: account.id,
+                accountName: account.name,
+                attempt: attemptId,
+                text: chunk,
+              })
+            },
+            onSession: (sessionId, identity) => {
+              cursor.sessions![account.id] = {
+                id: sessionId,
+                identity: identity ?? cursor.sessions![account.id]?.identity,
+                lastSeq: cursor.sessions![account.id]?.lastSeq,
+              }
+              save()
+            },
+            onRateLimit: (update) => {
+              const existing = this.store.find("quotas", account.id)
+              const base: Subscription = existing?.status ?? {
+                signedIn: true,
+                confirmed: true,
+                reason: "",
+              }
+              this.saveQuota(
+                account.id,
+                {
+                  ...base,
+                  ...(update.remaining ? { remaining: update.remaining } : {}),
+                  ...(update.resets ? { resets: update.resets } : {}),
+                  ...(update.durations ? { durations: update.durations } : {}),
+                },
+                update.identity ?? existing?.identity,
+              )
+            },
+          })
+
+          // Success! Clear stale cooldown, persist native session & active account.
+          this.store.remove("cooldowns", account.id)
+          const nextSeq = this.store.latestSeq(job.session) + 1
+          const resolvedSessionId = result.sessionId ?? (useNativeResume ? savedSession?.id : undefined)
+          if (resolvedSessionId) {
+            cursor.sessions[account.id] = {
+              id: resolvedSessionId,
+              identity: result.identity ?? savedSession?.identity,
+              lastSeq: nextSeq,
+            }
+          }
+          cursor.activeAccount = account.id
+          delete cursor.partial
+          job.activeAccount = account.id
+          job.activeProvider = account.provider
+          save()
+
+          const session = this.store.find("sessions", job.session)
+          if (session && session.activeAccount !== account.id) {
+            session.activeAccount = account.id
+            this.store.put("sessions", session)
+          }
+
+          event("profile", {
+            attempt: attemptId,
+            profile: account.provider,
+            accountId: account.id,
+            accountName: account.name,
+            retry,
+            state: "complete",
+          })
+          return result.text
+        } catch (err) {
+          if (signal.aborted) throw signal.reason ?? err
+          if (err instanceof SessionExpiredError && !reseededAfterExpiry) {
+            delete cursor.sessions[account.id]
+            savedSession = undefined
+            reseededAfterExpiry = true
+            save()
+            retry--
+            continue
+          }
+          const msg = errorText(err)
+          const status = err instanceof Stop ? err.state : classifyProviderError(msg)
+          if (status === "cancelled" || status === "paused") throw err
+
+          if (status === "quota") {
+            const resetAt =
+              (err instanceof Stop && err.resumeAt) ||
+              parseResetTime(msg) ||
+              Math.floor(Date.now() / 1000) + DEFAULT_QUOTA_COOLDOWN_SEC
+            const identity = cursor.sessions[account.id]?.identity ?? this.store.find("quotas", account.id)?.identity
+            if (streamedThisAttempt.trim()) {
+              partialText = partialText ? `${partialText}\n${streamedThisAttempt.trim()}` : streamedThisAttempt.trim()
+              cursor.partial = partialText
+            }
+            this.store.put("cooldowns", {
+              id: account.id,
+              provider: account.provider,
+              until: resetAt,
+              reason: msg,
+              identity,
+              updatedAt: Math.floor(Date.now() / 1000),
+            })
+            const prevQuota = this.store.find("quotas", account.id)
+            if (prevQuota) {
+              this.store.put("quotas", {
+                ...prevQuota,
+                status: { ...prevQuota.status, cooldownUntil: resetAt, cooldownReason: msg },
+                updatedAt: Math.floor(Date.now() / 1000),
+              })
+            }
+            exhaustedResets.push(resetAt)
+            exhaustedGroups.add(account.id)
+            if (identity) exhaustedGroups.add(identity)
+            cursor.groups = [...exhaustedGroups]
+            save()
+            lastFailedLabel = label
+            event("profile", {
+              attempt: attemptId,
+              profile: account.provider,
+              accountId: account.id,
+              accountName: account.name,
+              retry,
+              state: "quota",
+              message: msg,
+              resetsAt: resetAt,
+            })
+            break
+          }
+
+          event("profile", {
+            attempt: attemptId,
+            profile: account.provider,
+            accountId: account.id,
+            accountName: account.name,
+            retry,
+            state: status,
+            message: msg,
+          })
+
+          if (status === "temporary" && retry < maxTempRetries) {
+            await sleep(this.retryDelayMs, undefined, { signal }).catch((e) => {
+              throw signal.reason ?? e
+            })
+            continue
+          }
+
+          diagnostics.push(`${label}: ${msg}`)
+          if (streamedThisAttempt.trim()) {
+            partialText = partialText ? `${partialText}\n${streamedThisAttempt.trim()}` : streamedThisAttempt.trim()
+            cursor.partial = partialText
+            save()
+          }
+          if (!lastFailedLabel) lastFailedLabel = label
+          break
+        }
+      }
+    }
+
+    if (exhaustedResets.length > 0) {
+      const earliestReset = Math.min(...exhaustedResets)
+      const resetLabel = formatResetClock(earliestReset)
+      throw new Stop(
+        "waiting",
+        `연동된 모든 AI 계정의 사용량이 소진되었습니다. 가장 빠른 갱신 시각(${resetLabel})에 자동으로 재개합니다.`,
+        earliestReset,
+      )
+    }
+    throw new Stop(
+      "authentication",
+      diagnostics.join(" / ") || "사용 가능한 연동 계정이 없습니다. 계정 및 클라우드에서 로그인과 확인을 완료하세요.",
+    )
+  }
+}

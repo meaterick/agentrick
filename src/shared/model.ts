@@ -1,4 +1,4 @@
-import type { CloudOperations, WebAccount } from "./cloud.ts"
+import type { CloudOperations, FailoverConfig, WebAccount } from "./cloud.ts"
 
 export type Values = Record<string, string | number | boolean>
 export type PortType = "text" | "int" | "bool"
@@ -63,6 +63,8 @@ export interface Workflow {
 }
 export interface Session {
   direct?: boolean
+  autoSwitch?: boolean
+  activeAccount?: string
   cloudAccount?: string
   cloudLinks?: Record<string, string>
   id: string
@@ -79,6 +81,7 @@ export interface Resource {
 export type Folder = Resource & { root: string }
 export interface Overview {
   accounts: WebAccount[]
+  failover: FailoverConfig
   selected: string
   sessions: Session[]
   resources: Resource[]
@@ -118,6 +121,9 @@ export interface Run {
   profiles: Preferences
   node_profiles?: Record<string, Preferences>
   inputs?: Values
+  resumeAt?: number
+  activeAccount?: string
+  activeProvider?: string
 }
 export interface Entry {
   run: string

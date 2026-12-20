@@ -8,7 +8,8 @@ import { once } from "node:events"
 import { Runtime, dispatch } from "../core/runtime.ts"
 import { connectCodex, Subscriptions, runCodexCloud } from "./codex.ts"
 import { CloudProfiles, installedBrowsers, openBrowser } from "./cloud.ts"
-import type { AccountPage, Browser } from "../shared/cloud.ts"
+import { ProviderRouter } from "./router.ts"
+import type { AccountAction, AccountPage, Browser, FailoverConfig } from "../shared/cloud.ts"
 import { directory } from "../core/files.ts"
 import { parseGraph, validate } from "../shared/graph.ts"
 import { check, errorText } from "../shared/safety.ts"
@@ -30,6 +31,7 @@ let window: BrowserWindow
 let runtime: Runtime | undefined
 let cloud: CloudProfiles
 let subscriptions: Subscriptions
+let router: ProviderRouter
 let update: Release | undefined
 let installing = false
 let exiting = false
@@ -97,7 +99,26 @@ async function request(local: Runtime, method: string, args: unknown[]) {
     case "codex_status":
       return subscriptions.status(String(args[0]), String(args[1]))
     case "subscription":
-      return subscriptions.account(String(args[0]), String(args[1]))
+    case "cli_account":
+      return router.accountAction(String(args[0]), args[1] as AccountAction)
+    case "failover_get":
+      return router.getFailover()
+    case "failover_save":
+      return router.saveFailover(args[0] as FailoverConfig)
+    case "failover_select":
+      return cloud.selectAutoSwitch(String(args[0]), args[1] === true)
+    case "pool_status":
+      return router.poolStatus(args[0] === true)
+    case "detect_accounts":
+      return router.detectAccounts()
+    case "clear_cooldown":
+      return router.clearCooldown(String(args[0]))
+    case "handoff_web":
+      return cloud.handoffWeb(
+        String(args[0]),
+        String(args[1]),
+        router.buildWebHandoff(String(args[0])),
+      )
     case "browsers":
       return cloud.browsers()
     case "new_account":
@@ -172,12 +193,16 @@ async function openWindow() {
     (id, url) => cloud.authorize(id, url),
     runCodexCloud(executable),
   )
-  runtime.engine.direct = subscriptions.direct
+  router = new ProviderRouter(runtime, subscriptions, {
+    defaultBrowser: () => cloud.browsers()[0] ?? "edge",
+  })
+  runtime.engine.direct = router.direct
+  runtime.engine.syncAutoResume()
   cloud = new CloudProfiles(runtime, {
     browsers: installedBrowsers(),
     open: openBrowser,
     disconnect: async (id) => {
-      await subscriptions.account(id, "logout")
+      await router.accountAction(id, "logout")
     },
     copy: (text) => clipboard.writeText(text),
     confirmDelete: async (name) => {
@@ -186,7 +211,7 @@ async function openWindow() {
         title: "계정 삭제",
         message: name + " 계정을 이 PC의 Agentrick에서 삭제할까요?",
         detail:
-          "이 계정으로 연 브라우저 창을 모두 닫으세요. 전용 브라우저의 로그인 정보, 방문 기록, 저장된 설정, 전용 Codex CLI 데이터와 모든 세션의 작업 링크를 삭제합니다. Agentrick 대화 기록과 서비스의 계정 및 클라우드 작업은 유지됩니다.",
+          "이 계정으로 연 브라우저 창을 모두 닫으세요. 전용 브라우저의 로그인 정보, 방문 기록, 저장된 설정, 전용 CLI 데이터와 모든 세션의 작업 링크를 삭제합니다. Agentrick 대화 기록과 서비스의 계정 및 클라우드 작업은 유지됩니다.",
         buttons: ["취소", "이 PC에서 삭제"],
         defaultId: 0,
         cancelId: 0,
@@ -258,7 +283,7 @@ else {
     if (!runtime || exiting) return
     event.preventDefault()
     exiting = true
-    subscriptions?.close()
+    router?.close()
     void runtime.close().finally(() => app.quit())
   })
   app.on("window-all-closed", () => app.quit())

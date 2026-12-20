@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react"
 import { active, type Action, type Entry, type Run } from "../shared/model.ts"
+import { isProvider, providers } from "../shared/cloud.ts"
 import { catalog } from "../shared/profiles.ts"
 import { IconButton, State, stateNames } from "./common.tsx"
 
@@ -49,12 +50,29 @@ function lines(events: Entry[]) {
   return result
 }
 
+function formatShortReset(epochSec: unknown) {
+  if (typeof epochSec !== "number" || !Number.isFinite(epochSec)) return ""
+  return new Date(epochSec * 1000).toLocaleString("ko-KR", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  })
+}
+
 function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
   const {
     entry: { kind, body, stamp },
     text,
   } = line
-  const profile = catalog[String(body.profile)]?.name || String(body.profile || "")
+  const rawProfile = String(body.profile || "")
+  const baseProfile = isProvider(rawProfile)
+    ? providers[rawProfile].name
+    : catalog[rawProfile]?.name || rawProfile
+  const profile =
+    typeof body.accountName === "string" && body.accountName
+      ? `${baseProfile} · ${body.accountName}`
+      : baseProfile
   const time = new Date(stamp * 1000).toLocaleTimeString("ko-KR", {
     hour: "2-digit",
     minute: "2-digit",
@@ -122,17 +140,26 @@ function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
     return (
       <button className="status-line" onClick={inspect}>
         <State value={String(body.state)} />
-        실행 기록
+        {body.state === "waiting" && body.resumeAt
+          ? `${formatShortReset(body.resumeAt)} 자동 재개 예정`
+          : "실행 기록"}
         <ChevronRight size={14} />
       </button>
     )
+  const resetText = formatShortReset(body.resetsAt)
   const labels: Record<string, string> = {
     tool: `${body.node} · ${body.operation}`,
-    profile: `${profile} · ${stateNames[String(body.state)] || body.state}`,
-    profile_skip: `${profile} · 공유 한도 소진으로 건너뜀`,
+    profile: `${profile} · ${stateNames[String(body.state)] || body.state}${resetText ? ` (${resetText} 갱신)` : ""}`,
+    profile_skip: resetText
+      ? `${profile} · 한도 소진(${resetText} 갱신)으로 건너뜀`
+      : `${profile} · 공유 한도 소진으로 건너뜀`,
     node: `${body.node} · ${body.message || stateNames[String(body.state)] || body.state}`,
     result: `${body.node} · ${stateNames[String(body.state)] || "완료"}`,
-    handoff: `${profile}에 작업 인계`,
+    handoff:
+      typeof body.from === "string" && body.from && typeof body.to === "string" && body.to
+        ? `${body.from} → ${body.to}로 작업 자동 인계`
+        : `${profile}에 작업 인계`,
+    auto_resume: `한도 갱신 시각 도달 · 자동 재개`,
     file: `${body.path} · ${body.change === "created" ? "새 파일" : "수정"}`,
     test: String(body.summary),
   }

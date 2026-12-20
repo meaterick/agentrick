@@ -1,7 +1,7 @@
 {
   "name": "agentrick",
   "productName": "Agentrick",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Agentrick desktop sessions and workflow editor",
   "author": "meaterick",
   "private": true,

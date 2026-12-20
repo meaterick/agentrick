@@ -55,6 +55,7 @@ export interface WebAccount {
   provider: Provider
   name: string
   browser: Browser
+  hostCli?: boolean
 }
 export type AccountPage = "login" | "usage" | "docs"
 export interface Subscription {
@@ -64,14 +65,31 @@ export interface Subscription {
   remaining?: number[]
   resets?: number[]
   durations?: (number | null)[]
+  cooldownUntil?: number
+  cooldownReason?: string
+  checkedAt?: number
+  cliInstalled?: boolean
+  cliSource?: "bundled" | "system"
+  authMethod?: string
   reason: string
   confirmed: boolean
 }
+export interface FailoverConfig {
+  enabled: boolean
+  order: string[]
+  autoResume: boolean
+  includeFiles: boolean
+}
+export interface AccountStatus extends Subscription {
+  accountId: string
+  provider: Provider
+  name: string
+  eligible: boolean
+}
+export type AccountAction = "status" | "login" | "logout" | "confirm" | "revoke" | "cancel"
 export interface CloudOperations {
-  subscription: (
-    id: string,
-    action: "status" | "login" | "logout" | "confirm" | "revoke" | "cancel",
-  ) => Subscription
+  subscription: (id: string, action: AccountAction) => Subscription
+  cli_account: (id: string, action: AccountAction) => Subscription
   codex_submit: (
     session: string,
     account: string,
@@ -88,6 +106,13 @@ export interface CloudOperations {
   cloud_link: (session: string, account: string, link: string) => void
   cloud_open: (session: string, account: string) => void
   cloud_prepare: (session: string, account: string, prompt: string) => void
+  failover_get: () => FailoverConfig
+  failover_save: (config: FailoverConfig) => FailoverConfig
+  failover_select: (session: string, enabled: boolean) => void
+  pool_status: (refresh?: boolean) => AccountStatus[]
+  detect_accounts: () => WebAccount[]
+  clear_cooldown: (id: string) => void
+  handoff_web: (session: string, account: string) => void
 }
 
 export function isProvider(id: unknown): id is Provider {

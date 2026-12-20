@@ -10,6 +10,8 @@ import { Stop } from "../core/agents.ts"
 import { uid, type Store } from "../core/store.ts"
 import { taskLink, type Subscription } from "../shared/cloud.ts"
 import { check, clean, redact } from "../shared/safety.ts"
+import { createRedactingStream, SessionExpiredError, type ProviderAdapter } from "./cli.ts"
+import { classifyProviderError, DEFAULT_QUOTA_COOLDOWN_SEC, parseResetTime } from "./failover.ts"
 
 type Notice = { method: string; params: Record<string, unknown> }
 export interface Rpc {
@@ -154,7 +156,7 @@ export async function connectCodex(executable: string, home: string, signal: Abo
   }
   try {
     await rpc.call("initialize", {
-      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.1.0" },
+      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.2.0" },
       capabilities: { experimentalApi: false },
     })
     send({ method: "initialized", params: {} })
@@ -270,6 +272,7 @@ export class Subscriptions {
   private store: Store
   private root: string
   private active = new Map<string, AbortController>()
+  private identities = new Map<string, string>()
   private authorize: (id: string, url: string) => Promise<void>
   constructor(
     store: Store,
@@ -283,6 +286,9 @@ export class Subscriptions {
     this.root = root
     this.create = create
     this.authorize = authorize
+  }
+  groupIdentity(key: string) {
+    return this.identities.get(key)
   }
   private async run<T>(
     key: string,
@@ -322,11 +328,20 @@ export class Subscriptions {
   }
   private async inspect(rpc: Rpc, key: string) {
     const { account } = accountSchema.parse(await rpc.call("account/read", { refreshToken: false }))
-    if (!account)
+    if (!account) {
+      this.identities.delete(key)
       return {
         identity: "",
-        status: { signedIn: false, reason: "ChatGPT 로그인이 필요합니다.", confirmed: false } as Subscription,
+        groupIdentity: "",
+        status: {
+          signedIn: false,
+          cliInstalled: true,
+          cliSource: "bundled",
+          reason: "ChatGPT 로그인이 필요합니다.",
+          confirmed: false,
+        } as Subscription,
       }
+    }
     const {
       accountId,
       snapshot,
@@ -335,15 +350,22 @@ export class Subscriptions {
     const identity = createHash("sha256")
       .update([key, account.email, account.planType, accountId].join("\0"))
       .digest("hex")
+    const groupIdentity = createHash("sha256")
+      .update(["codex", account.email.toLowerCase(), accountId].join("\0"))
+      .digest("hex")
+    this.identities.set(key, groupIdentity)
     const confirmed = this.store.list("approvals").some((v) => v.id === key && v.identity === identity)
     const status: Subscription = {
       signedIn: true,
       label: account.email.replace(/^(.).+@/, "$1•••@"),
       plan: account.planType,
+      cliInstalled: true,
+      cliSource: "bundled",
+      authMethod: "chatgpt",
       confirmed,
       ...info,
     }
-    return { identity, status, snapshot }
+    return { identity, groupIdentity, status, snapshot }
   }
   async account(key: string, action: string): Promise<Subscription> {
     check(
@@ -541,5 +563,141 @@ export class Subscriptions {
       600000,
       signal,
     )
+  }
+  asAdapter(): ProviderAdapter {
+    const exhaustedReset = (info: { remaining?: number[]; resets?: number[] }) => {
+      const resets = (info.remaining ?? []).flatMap((n, i) => (n === 0 && info.resets?.[i] ? [info.resets[i]] : []))
+      return resets.length ? Math.max(...resets) : Math.floor(Date.now() / 1000) + DEFAULT_QUOTA_COOLDOWN_SEC
+    }
+    return {
+      inspect: async (account, signal) =>
+        this.run(
+          account.id,
+          async (rpc) => {
+            const { groupIdentity, status } = await this.inspect(rpc, account.id)
+            return { identity: groupIdentity, status }
+          },
+          30000,
+          signal,
+        ),
+      login: async (account, signal) =>
+        this.run(
+          account.id,
+          async (rpc) => {
+            this.store.put("approvals", { id: account.id, identity: "" })
+            const { authUrl, loginId } = loginDestination(
+              await rpc.call("account/login/start", { type: "chatgpt" }),
+            )
+            const [done] = await Promise.all([
+              rpc.notice("account/login/completed"),
+              this.authorize(account.id, authUrl),
+            ])
+            check(done.loginId === loginId && done.success === true, "ChatGPT 로그인을 완료하지 못했습니다.")
+            const { groupIdentity, status } = await this.inspect(rpc, account.id)
+            return { identity: groupIdentity, status }
+          },
+          180000,
+          signal,
+        ),
+      logout: (account) => this.account(account.id, "logout"),
+      turn: async (options) => {
+        const key = options.account.id
+        return this.run(
+          key,
+          async (rpc) => {
+            const { groupIdentity, status, snapshot } = await this.inspect(rpc, key)
+            options.onRateLimit?.({
+              remaining: status.remaining,
+              resets: status.resets,
+              durations: status.durations,
+              identity: groupIdentity,
+            })
+            if (!status.signedIn) {
+              throw new Stop("authentication", status.reason || "ChatGPT 로그인이 필요합니다.")
+            }
+            if (status.remaining?.includes(0)) {
+              throw new Stop("quota", status.reason, exhaustedReset(status))
+            }
+            if (status.reason || !snapshot) {
+              throw new Stop(classifyProviderError(status.reason), status.reason)
+            }
+            if (!status.confirmed) {
+              throw new Stop(
+                "authentication",
+                "계정에서 자동 충전이 꺼져 있는지 확인한 뒤 직접 연결을 켜세요.",
+              )
+            }
+            if (options.expectedIdentity && options.expectedIdentity !== groupIdentity) {
+              throw new SessionExpiredError("로그인 계정이 변경되었습니다.")
+            }
+            const previous = options.sessionId
+            let thread: string
+            try {
+              const result = await rpc.call(previous ? "thread/resume" : "thread/start", {
+                ...(previous ? { threadId: previous } : {}),
+                sandbox: "read-only",
+                approvalPolicy: "never",
+                modelProvider: "openai",
+              })
+              thread = z.object({ thread: z.object({ id }) }).parse(result).thread.id
+              if (previous && thread !== previous) throw new SessionExpiredError("같은 Codex 대화를 열 수 없습니다.")
+            } catch (err) {
+              if (previous) throw new SessionExpiredError("기존 Codex 대화를 재개할 수 없습니다.")
+              throw err
+            }
+            options.onSession?.(thread, groupIdentity)
+            const redactor = createRedactingStream(options.onDelta)
+            rpc.listen(({ method, params }) => {
+              if (method === "account/rateLimits/updated") {
+                const changes = z.record(z.string(), z.unknown()).parse(params.rateLimits)
+                for (const [field, value] of Object.entries(changes)) if (value != null) snapshot[field] = value
+                const current = quota(snapshot, status.plan!)
+                options.onRateLimit?.({
+                  remaining: current.remaining,
+                  resets: current.resets,
+                  durations: current.durations,
+                  identity: groupIdentity,
+                })
+                if (current.remaining?.includes(0)) {
+                  this.active.get(key)?.abort(new Stop("quota", current.reason, exhaustedReset(current)))
+                } else if (current.reason) {
+                  this.active.get(key)?.abort(new Stop("policy", current.reason))
+                }
+              }
+              if (params.threadId !== thread) return
+              if (method === "item/agentMessage/delta" && typeof params.delta === "string") {
+                if (!redactor.push(params.delta))
+                  this.active.get(key)?.abort(new Stop("failure", "응답이 너무 깁니다."))
+              }
+            })
+            options.signal.throwIfAborted()
+            const [completed] = await Promise.all([
+              rpc.notice("turn/completed"),
+              rpc.call("turn/start", {
+                threadId: thread,
+                input: [{ type: "text", text: clean(options.prompt), text_elements: [] }],
+                approvalPolicy: "never",
+                sandboxPolicy: { type: "readOnly", networkAccess: false },
+              }),
+            ])
+            const turnInfo = completed.turn as { status?: string; error?: { message?: string } } | undefined
+            if (completed.threadId !== thread || turnInfo?.status !== "completed") {
+              const rawError = turnInfo?.error?.message || "Codex 응답이 중단되었습니다. 한도와 인증을 확인하세요."
+              const kind = classifyProviderError(rawError)
+              const resetAt =
+                parseResetTime(rawError) ??
+                (kind === "quota" ? exhaustedReset(status) : undefined)
+              throw new Stop(kind, redact(rawError).slice(0, 500), resetAt)
+            }
+            const text = redactor.finish().trim()
+            check(text, "응답 내용이 없습니다.")
+            return { text, sessionId: thread, identity: groupIdentity }
+          },
+          600000,
+          options.signal,
+        )
+      },
+      close: () => this.close(),
+    }
   }
 }

@@ -568,6 +568,129 @@ dialog.wide {
   margin-top: 4px;
   accent-color: #23775f;
 }
+.usage-row.compact {
+  font-size: 12px;
+  margin-top: 4px;
+}
+.service-mark.auto {
+  background: linear-gradient(135deg, #c86840, #23775f, #526ed4);
+}
+.failover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.failover-list h4 {
+  margin: 4px 0 0;
+}
+.empty-pool {
+  padding: 14px;
+  border-radius: 10px;
+  background: #f4f5f1;
+}
+.pool-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fcfcfb;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pool-card.unlinked {
+  background: #f7f7f4;
+  border-style: dashed;
+}
+.pool-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.pool-rank {
+  font: 700 11px var(--mono);
+  color: #6b6c65;
+  background: #ecece6;
+  border-radius: 6px;
+  padding: 3px 7px;
+  flex: none;
+}
+.pool-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.pool-meta strong {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pool-meta span {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pool-badge {
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 3px 9px;
+  flex: none;
+}
+.pool-badge.ready {
+  background: #e5f5ec;
+  color: #16653e;
+}
+.pool-badge.cooldown {
+  background: #fff0e5;
+  color: #b44c1a;
+}
+.pool-badge.warn {
+  background: #fdf6d8;
+  color: #8a6408;
+}
+.pool-badge.off {
+  background: #ecece7;
+  color: #6b6c65;
+}
+.pool-reason {
+  font-size: 12px;
+  color: #8c4a27;
+}
+.pool-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.failover-options {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f4f5f1;
+}
+.notice-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.notice-row .notice {
+  margin: 0;
+}
+.web-handoff-btn {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.chain-pills {
+  gap: 5px;
+}
 @media (max-width: 1080px) {
   .terminal-view .context,
   .terminal-view .conversation,

@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react"
 import {
+  ArrowDown,
+  ArrowRightLeft,
+  ArrowUp,
   ArrowUpRight,
   BookOpen,
   Check,
@@ -9,28 +12,39 @@ import {
   Link2,
   Monitor,
   Plus,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
   Trash2,
   Users,
+  X,
 } from "lucide-react"
 import {
   browserNames,
   providers,
+  type AccountAction,
   type AccountPage,
+  type AccountStatus,
   type Browser,
+  type FailoverConfig,
   type Provider,
-  type WebAccount,
   type Subscription,
+  type WebAccount,
 } from "../shared/cloud.ts"
 import type { Session } from "../shared/model.ts"
-import { call, message, Modal, ErrorLine, IconButton } from "./common.tsx"
+import { call, ErrorLine, IconButton, message, Modal } from "./common.tsx"
 
 type Props = {
   accounts: WebAccount[]
+  failover: FailoverConfig
   session: Session
+  initialTab?: "auto"
   close(): void
   refresh(): Promise<void>
   busy: boolean
 }
+
+const AUTO_TAB = "__auto__"
 
 function usageRange(minutes: number | null | undefined, index: number) {
   if (!minutes) return "한도 " + (index + 1)
@@ -41,8 +55,21 @@ function usageRange(minutes: number | null | undefined, index: number) {
       : minutes + "분"
 }
 
-export function Accounts({ accounts, session, close, refresh, busy }: Props) {
-  const [selected, setSelected] = useState(session.cloudAccount ?? accounts[0]?.id ?? "")
+function formatTime(epochSec: number) {
+  return new Date(epochSec * 1000).toLocaleString("ko-KR", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  })
+}
+
+export function Accounts({ accounts, failover, session, initialTab, close, refresh, busy }: Props) {
+  const [selected, setSelected] = useState(
+    initialTab === "auto" || session.autoSwitch
+      ? AUTO_TAB
+      : (session.cloudAccount ?? accounts[0]?.id ?? ""),
+  )
   const [service, setService] = useState<Provider>("claude")
   const [alias, setAlias] = useState("")
   const [browser, setBrowser] = useState<Browser>()
@@ -52,9 +79,17 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
   const [status, setStatus] = useState("")
   const [usage, setUsage] = useState<Subscription>()
   const [authorizing, setAuthorizing] = useState(false)
-  const current = accounts.find((item) => item.id === selected)
+  const [pool, setPool] = useState<AccountStatus[]>([])
+  const [poolBusy, setPoolBusy] = useState(false)
+  const [config, setConfig] = useState<FailoverConfig>(failover)
+
+  const isAuto = selected === AUTO_TAB
+  const current = isAuto ? undefined : accounts.find((item) => item.id === selected)
   const provider = current?.provider ?? service
   const info = providers[provider]
+
+  useEffect(() => setConfig(failover), [failover])
+
   useEffect(() => {
     void call("browsers")
       .then((list) => {
@@ -63,6 +98,24 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
       })
       .catch((e) => setError(message(e)))
   }, [])
+
+  async function loadPool(live = false) {
+    setPoolBusy(true)
+    try {
+      const [latestConfig, list] = await Promise.all([call("failover_get"), call("pool_status", live)])
+      setConfig(latestConfig)
+      setPool(list)
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setPoolBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    void loadPool(false)
+  }, [accounts.length])
+
   async function doWork(work: () => Promise<void>) {
     if (waiting) return
     setWaiting(true)
@@ -76,6 +129,7 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
       setWaiting(false)
     }
   }
+
   function choose(id: string) {
     setUsage(undefined)
     setSelected(id)
@@ -83,12 +137,21 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
     setStatus("")
     setAlias("")
   }
+
   const select = (id: string | null, direct = false) =>
     doWork(async () => {
       await call("cloud_select", session.id, id, direct)
       await refresh()
       close()
     })
+
+  const selectAuto = () =>
+    doWork(async () => {
+      await call("failover_select", session.id, true)
+      await refresh()
+      close()
+    })
+
   const page = (account: WebAccount, which: AccountPage) =>
     doWork(async () => {
       await call("account_page", account.id, which)
@@ -98,17 +161,20 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
           : "전용 브라우저 창에서 확인하세요.",
       )
     })
-  const inspect = (action: "status" | "login" | "logout" | "confirm" | "revoke") =>
+
+  const inspect = (action: Exclude<AccountAction, "cancel">, targetId = selected) =>
     doWork(async () => {
-      setUsage(undefined)
+      if (targetId === selected) setUsage(undefined)
       if (action === "login") setAuthorizing(true)
       try {
-        const result = await call("subscription", selected, action)
-        setUsage(result)
+        const result = await call("cli_account", targetId, action)
+        if (targetId === selected) setUsage(result)
+        await refresh()
+        await loadPool(false)
         if (
           (action === "logout" || action === "revoke") &&
           session.direct &&
-          session.cloudAccount === selected
+          session.cloudAccount === targetId
         ) {
           await call("cloud_select", session.id, null)
           await refresh()
@@ -117,9 +183,55 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
         setAuthorizing(false)
       }
     })
+
   useEffect(() => {
-    if (current?.provider === "codex" && !busy) void inspect("status")
+    if (current?.provider === "codex" && !busy) {
+      void inspect("status", current.id)
+    }
   }, [selected])
+
+  useEffect(() => {
+    if (current && (current.provider === "claude" || current.provider === "gemini") && !usage) {
+      const cached = pool.find((p) => p.accountId === current.id)
+      if (cached) setUsage(cached)
+    }
+  }, [selected, pool])
+
+  const saveConfig = (next: FailoverConfig) =>
+    doWork(async () => {
+      const saved = await call("failover_save", next)
+      setConfig(saved)
+      await refresh()
+      await loadPool(false)
+    })
+
+  const moveOrder = (index: number, offset: number) => {
+    const nextOrder = [...config.order]
+    nextOrder.splice(index + offset, 0, ...nextOrder.splice(index, 1))
+    void saveConfig({ ...config, order: nextOrder })
+  }
+
+  const toggleInOrder = (id: string, include: boolean) => {
+    const nextOrder = include
+      ? config.order.includes(id)
+        ? config.order
+        : [...config.order, id]
+      : config.order.filter((item) => item !== id)
+    void saveConfig({ ...config, order: nextOrder })
+  }
+
+  const detectClis = () =>
+    doWork(async () => {
+      const added = await call("detect_accounts")
+      await refresh()
+      await loadPool(true)
+      setStatus(
+        added.length
+          ? `${added.map((a) => a.name).join(", ")} 계정을 자동으로 연동했습니다.`
+          : "기존 계정과 로컬 CLI 상태를 새로고침했습니다.",
+      )
+    })
+
   const suggestion = info.name + " " + (accounts.filter((a) => a.provider === service).length + 1)
   const add = () =>
     doWork(async () => {
@@ -129,7 +241,16 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
       choose(account.id)
       setStatus("프로필을 만들었습니다. 사용할 서비스에 로그인하세요.")
     })
+
   const disabled = waiting || busy
+  const poolById = new Map(pool.map((item) => [item.accountId, item]))
+  const linkedItems = config.order
+    .map((id) => poolById.get(id))
+    .filter((item): item is AccountStatus => !!item)
+  const unlinkedItems = pool.filter((item) => !config.order.includes(item.accountId))
+  const readyCount = linkedItems.filter((item) => item.eligible).length
+  const isLinked = current ? config.order.includes(current.id) : false
+
   return (
     <Modal title="계정 및 클라우드" wide busy={waiting} onClose={close}>
       <div className="account-grid">
@@ -137,7 +258,19 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
           <button className="local-choice" disabled={disabled} onClick={() => select(null)}>
             <Monitor />
             <span>로컬 PC</span>
-            {!session.cloudAccount && <Check />}
+            {!session.cloudAccount && !session.autoSwitch && <Check />}
+          </button>
+          <button
+            className={"auto-choice" + (isAuto ? " chosen" : "")}
+            disabled={waiting}
+            onClick={() => choose(AUTO_TAB)}
+          >
+            <ArrowRightLeft />
+            <span>
+              자동 전환 연동
+              <small>다중 AI 계정</small>
+            </span>
+            {session.autoSwitch && <Check />}
           </button>
           <h4>저장된 계정</h4>
           {accounts.map((item) => (
@@ -152,18 +285,218 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
               <ServiceMark provider={item.provider} />
               <span>
                 {item.name}
-                <small>{providers[item.provider].name}</small>
+                <small>
+                  {providers[item.provider].name}
+                  {config.order.includes(item.id) ? " · 연동" : ""}
+                </small>
               </span>
               {session.cloudAccount === item.id && <Check />}
             </button>
           ))}
-          <button className={current ? "" : "chosen"} disabled={waiting} onClick={() => choose("")}>
+          <button
+            className={!isAuto && !current ? "chosen" : ""}
+            disabled={waiting}
+            onClick={() => choose("")}
+          >
             <Plus />
             <span>계정 추가</span>
           </button>
         </nav>
         <div className="account-detail">
-          {!current ? (
+          {isAuto ? (
+            <>
+              <div className="account-title">
+                <span className="service-mark auto">⇄</span>
+                <div>
+                  <h3>통합 자동 전환 연동</h3>
+                  <p>
+                    연동 {linkedItems.length}개 · 즉시 사용 가능 {readyCount}개
+                  </p>
+                </div>
+                <span className="spacer" />
+              </div>
+              <p>
+                로그인·확인한 Claude, Codex(GPT), Gemini 계정을 지정한 순서로 연동합니다. 현재 계정의 사용량이
+                다 되면 최근 대화 문맥을 다음 계정으로 자동 인계해 작업을 계속하고, 모두 소진되면 가장 빠른
+                갱신 시각에 자동 재개합니다.
+              </p>
+              <div className="account-actions">
+                <button className="secondary" disabled={disabled || poolBusy} onClick={detectClis}>
+                  <Sparkles />
+                  PC CLI 로그인 자동 감지
+                </button>
+                <button
+                  className="secondary"
+                  disabled={waiting || poolBusy}
+                  onClick={() => void loadPool(true)}
+                >
+                  <RefreshCw className={poolBusy ? "spin" : ""} />
+                  전체 사용량 확인
+                </button>
+                <button className="secondary" disabled={waiting} onClick={() => choose("")}>
+                  <Plus />
+                  계정 추가
+                </button>
+              </div>
+              <div className="failover-list">
+                <h4>전환 우선순위</h4>
+                {!linkedItems.length ? (
+                  <p className="empty-pool">
+                    아직 연동된 계정이 없습니다. 위 버튼으로 로컬 CLI를 자동 감지하거나, 계정을 추가해
+                    로그인하면 자동으로 여기에 연동됩니다.
+                  </p>
+                ) : (
+                  linkedItems.map((item, idx) => {
+                    const inCooldown = !!item.cooldownUntil && item.cooldownUntil > Date.now() / 1000
+                    const badgeText = inCooldown
+                      ? `한도 소진 · ${formatTime(item.cooldownUntil!)} 갱신`
+                      : item.eligible
+                        ? "사용 가능"
+                        : item.signedIn && !item.reason && !item.confirmed
+                          ? "확인 필요"
+                          : item.cliInstalled === false
+                            ? "CLI 미설치"
+                            : "로그인 필요"
+                    const badgeClass = inCooldown
+                      ? "cooldown"
+                      : item.eligible
+                        ? "ready"
+                        : item.signedIn && !item.reason
+                          ? "warn"
+                          : "off"
+                    return (
+                      <div key={item.accountId} className="pool-card">
+                        <div className="pool-card-head">
+                          <small className="pool-rank">{idx + 1}순위</small>
+                          <ServiceMark provider={item.provider} />
+                          <div className="pool-meta">
+                            <strong>{item.name}</strong>
+                            <span>
+                              {providers[item.provider].name}
+                              {item.label ? ` · ${item.label}` : ""}
+                              {item.plan ? ` (${item.plan})` : ""}
+                            </span>
+                          </div>
+                          <span className={"pool-badge " + badgeClass}>{badgeText}</span>
+                        </div>
+                        {item.remaining && item.remaining.length > 0 && (
+                          <div className="usage-row compact">
+                            {item.remaining.map((n, i) => (
+                              <div key={i}>
+                                {usageRange(item.durations?.[i], i)} · {n}% 남음
+                                {item.resets?.[i] && " · " + formatTime(item.resets[i]) + " 갱신"}
+                                <progress max={100} value={n} />
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {item.reason && !inCooldown && <p className="pool-reason">{item.reason}</p>}
+                        <div className="pool-card-actions">
+                          {item.signedIn && !item.reason && !item.confirmed && (
+                            <button
+                              className="secondary"
+                              disabled={disabled}
+                              onClick={() => inspect("confirm", item.accountId)}
+                            >
+                              <Check />
+                              과금 해제 확인·활성화
+                            </button>
+                          )}
+                          {!item.signedIn && (
+                            <button
+                              className="secondary"
+                              disabled={waiting}
+                              onClick={() => choose(item.accountId)}
+                            >
+                              로그인 설정
+                            </button>
+                          )}
+                          {inCooldown && (
+                            <button
+                              className="secondary"
+                              disabled={waiting}
+                              onClick={() =>
+                                void doWork(async () => {
+                                  await call("clear_cooldown", item.accountId)
+                                  await loadPool(false)
+                                })
+                              }
+                            >
+                              <RotateCcw />
+                              쿨다운 해제
+                            </button>
+                          )}
+                          <span className="spacer" />
+                          <IconButton
+                            icon={ArrowUp}
+                            title="위로"
+                            disabled={waiting || idx === 0}
+                            click={() => moveOrder(idx, -1)}
+                          />
+                          <IconButton
+                            icon={ArrowDown}
+                            title="아래로"
+                            disabled={waiting || idx === linkedItems.length - 1}
+                            click={() => moveOrder(idx, 1)}
+                          />
+                          <IconButton
+                            icon={X}
+                            title="연동에서 제외"
+                            disabled={waiting}
+                            click={() => toggleInOrder(item.accountId, false)}
+                          />
+                        </div>
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+              {unlinkedItems.length > 0 && (
+                <div className="failover-list">
+                  <h4>미연동 계정</h4>
+                  {unlinkedItems.map((item) => (
+                    <div key={item.accountId} className="pool-card unlinked">
+                      <div className="pool-card-head">
+                        <ServiceMark provider={item.provider} />
+                        <div className="pool-meta">
+                          <strong>{item.name}</strong>
+                          <span>{providers[item.provider].name}</span>
+                        </div>
+                        <button
+                          className="secondary"
+                          disabled={waiting}
+                          onClick={() => toggleInOrder(item.accountId, true)}
+                        >
+                          <Plus />
+                          순서에 추가
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="failover-options">
+                <label className="inline">
+                  <input
+                    type="checkbox"
+                    checked={config.autoResume}
+                    disabled={waiting}
+                    onChange={(e) => void saveConfig({ ...config, autoResume: e.target.checked })}
+                  />
+                  모든 계정 한도 소진 시 가장 빠른 갱신 시각까지 대기 후 자동 재개
+                </label>
+                <label className="inline">
+                  <input
+                    type="checkbox"
+                    checked={config.includeFiles}
+                    disabled={waiting}
+                    onChange={(e) => void saveConfig({ ...config, includeFiles: e.target.checked })}
+                  />
+                  계정 전환 시 승인된 세션 작업 파일 내용도 문맥 인계에 포함
+                </label>
+              </div>
+            </>
+          ) : !current ? (
             <>
               <h3>어느 서비스를 사용하시나요?</h3>
               <div className="service-grid">
@@ -212,8 +545,8 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
               )}
               <p className="account-hint">
                 <Users />
-                같은 서비스도 별칭을 달리해 여러 계정을 추가할 수 있습니다. 로그인은 계정마다 분리된 브라우저
-                창에서 진행합니다.
+                Claude, Codex(GPT), Gemini 계정을 각각 등록하고 로그인하면 통합 자동 전환 풀에 자동으로
+                연동됩니다.
               </p>
             </>
           ) : (
@@ -224,6 +557,7 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
                   <h3>{current.name}</h3>
                   <p>
                     {info.name} · {browserNames[current.browser]}
+                    {isLinked ? " · 자동 전환 연동됨" : ""}
                   </p>
                 </div>
                 <span className="spacer" />
@@ -243,10 +577,10 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
               </div>
               {provider === "codex" && (
                 <div className="codex-subscription">
-                  <h4>앱에서 직접 대화</h4>
+                  <h4>앱에서 직접 대화 및 자동 전환 연동</h4>
                   <p>
-                    공식 Codex CLI로 로그인합니다. 개인 Plus·Pro 구독의 크레딧 잔액이 0일 때만 요청합니다.
-                    로컬 파일은 전송하지 않습니다.
+                    공식 Codex CLI로 로그인합니다. 개인 Plus·Pro 구독의 크레딧 잔액이 0일 때만 요청하며,
+                    확인 완료 시 통합 자동 전환 풀에 자동으로 연동됩니다.
                   </p>
                   {usage?.signedIn && (
                     <div className="usage-row">
@@ -256,15 +590,7 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
                       {usage.remaining?.map((n, i) => (
                         <div key={i}>
                           {usageRange(usage.durations?.[i], i)} · {n}% 남음
-                          {usage.resets?.[i] &&
-                            " · " +
-                              new Date(usage.resets[i] * 1000).toLocaleString("ko-KR", {
-                                month: "short",
-                                day: "numeric",
-                                hour: "2-digit",
-                                minute: "2-digit",
-                              }) +
-                              " 갱신"}
+                          {usage.resets?.[i] && " · " + formatTime(usage.resets[i]) + " 갱신"}
                           <progress max={100} value={n} />
                         </div>
                       ))}
@@ -276,7 +602,7 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
                     {authorizing ? (
                       <button
                         className="secondary"
-                        onClick={() => void call("subscription", selected, "cancel")}
+                        onClick={() => void call("cli_account", selected, "cancel")}
                       >
                         로그인 취소
                       </button>
@@ -306,8 +632,78 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
                     </label>
                   )}
                   {usage?.confirmed && !usage.reason && (
-                    <button className="primary" disabled={disabled} onClick={() => select(selected, true)}>
-                      구독으로 직접 대화
+                    <div className="account-actions">
+                      <button className="primary" disabled={disabled} onClick={() => select(selected, true)}>
+                        구독으로 직접 대화
+                      </button>
+                      <button className="secondary" disabled={disabled} onClick={() => choose(AUTO_TAB)}>
+                        <ArrowRightLeft />
+                        자동 전환 순서 보기
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+              {(provider === "claude" || provider === "gemini") && (
+                <div className="codex-subscription">
+                  <h4>앱에서 자동 전환 연동 (공식 CLI)</h4>
+                  <p>
+                    {provider === "claude"
+                      ? "PC에 설치된 공식 Claude Code CLI(claude) 로그인을 그대로 사용합니다. Agentrick은 토큰을 읽거나 저장하지 않습니다."
+                      : "PC에 설치된 공식 Gemini CLI(gemini)를 자동 전환 풀에 연동합니다. CLI가 없으면 아래 공식 클라우드 창으로 문맥 인계를 사용할 수 있습니다."}
+                  </p>
+                  {usage?.signedIn && (
+                    <div className="usage-row">
+                      <b>
+                        {usage.label}
+                        {usage.plan ? ` · ${usage.plan}` : ""}
+                      </b>
+                      {usage.cooldownUntil && usage.cooldownUntil > Date.now() / 1000 && (
+                        <div>한도 소진 · {formatTime(usage.cooldownUntil)} 갱신 예정</div>
+                      )}
+                    </div>
+                  )}
+                  {waiting && !authorizing && <p role="status">CLI 상태 확인 중…</p>}
+                  {usage?.reason && <p role="status">{usage.reason}</p>}
+                  <div className="account-actions">
+                    {provider === "claude" &&
+                      (authorizing ? (
+                        <button
+                          className="secondary"
+                          onClick={() => void call("cli_account", selected, "cancel")}
+                        >
+                          로그인 취소
+                        </button>
+                      ) : (
+                        <button
+                          className="secondary"
+                          disabled={disabled}
+                          onClick={() => inspect(usage?.signedIn ? "logout" : "login")}
+                        >
+                          {usage?.signedIn ? "CLI 로그아웃" : "Claude CLI 로그인"}
+                        </button>
+                      ))}
+                    <button className="secondary" disabled={disabled} onClick={() => inspect("status")}>
+                      CLI 연결 확인
+                    </button>
+                  </div>
+                  {usage?.signedIn && !usage.reason && (
+                    <label className="inline">
+                      <input
+                        type="checkbox"
+                        checked={usage.confirmed}
+                        disabled={disabled}
+                        onChange={(e) => inspect(e.target.checked ? "confirm" : "revoke")}
+                      />
+                      {provider === "claude"
+                        ? "Claude Settings → Usage에서 추가 사용량(Usage credits)을 껐습니다. 자동 전환 연동에 포함합니다."
+                        : "Gemini CLI의 인증 및 과금·한도 설정을 확인했습니다. 자동 전환 연동에 포함합니다."}
+                    </label>
+                  )}
+                  {usage?.confirmed && !usage.reason && (
+                    <button className="secondary" disabled={disabled} onClick={() => choose(AUTO_TAB)}>
+                      <ArrowRightLeft />
+                      자동 전환 순서 보기
                     </button>
                   )}
                 </div>
@@ -332,23 +728,25 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
                 </button>
               </div>
               <p>
-                로그인 상태와 로그아웃은 공식 사이트에서 관리하세요. Agentrick은 비밀번호나 로그인 토큰을 읽지
-                않습니다.
+                로그인 상태와 로그아웃은 공식 사이트 또는 공식 CLI에서 관리하세요. Agentrick은 비밀번호나
+                로그인 토큰을 읽지 않습니다.
               </p>
             </>
           )}
-          <div className={"account-guide" + (info.cloud ? "" : " unavailable")}>
-            <strong>
-              <Cloud />
-              {info.service}
-            </strong>
-            <p>{info.steps}</p>
-            <p>{info.billing}</p>
-          </div>
+          {!isAuto && (
+            <div className={"account-guide" + (info.cloud ? "" : " unavailable")}>
+              <strong>
+                <Cloud />
+                {info.service}
+              </strong>
+              <p>{info.steps}</p>
+              <p>{info.billing}</p>
+            </div>
+          )}
           {current && info.cloud && (
             <p>
-              이 세션을 선택하면 요청을 복사해 공식 창에서 보낼 수 있습니다. 로컬 파일과 대화 내역은 자동
-              전송되지 않습니다.
+              공식 클라우드를 선택하면 요청을 복사해 공식 창에서 보낼 수 있습니다. 로컬 파일과 대화 내역은
+              자동 전송되지 않습니다.
             </p>
           )}
           {busy && <p>실행이 끝나면 계정을 전환할 수 있습니다.</p>}
@@ -364,7 +762,15 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
         <button className="secondary" disabled={waiting} onClick={close}>
           닫기
         </button>
-        {!current ? (
+        {isAuto ? (
+          <button
+            className="primary"
+            disabled={disabled || !linkedItems.length}
+            onClick={selectAuto}
+          >
+            {session.autoSwitch ? "현재 세션으로 돌아가기" : "통합 자동 전환으로 사용"}
+          </button>
+        ) : !current ? (
           <button className="primary" disabled={!browser || waiting} onClick={add}>
             프로필 만들기
           </button>
@@ -467,7 +873,7 @@ export function TaskLink({
   account,
   close,
   refresh,
-}: Omit<Props, "accounts" | "busy"> & { account: WebAccount }) {
+}: Omit<Props, "accounts" | "failover" | "busy" | "initialTab"> & { account: WebAccount }) {
   const saved = session.cloudLinks?.[account.id]
   const [link, setLink] = useState(saved ?? "")
   const [error, setError] = useState("")
