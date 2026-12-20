@@ -1,20 +1,21 @@
 import { mkdirSync, realpathSync } from "node:fs"
 import path from "node:path"
-import type {
-  Action,
-  Folder,
-  Graph,
-  Operations,
-  Preferences,
-  Session,
-  Values,
-  Workflow,
+import {
+  active,
+  type Action,
+  type Folder,
+  type Graph,
+  type Operations,
+  type Preferences,
+  type Session,
+  type Values,
+  type Workflow,
 } from "../shared/model.ts"
 import { example } from "../shared/example.ts"
 import { inputsFor, validate } from "../shared/graph.ts"
 import { catalog, defaults, verifyProfiles } from "../shared/profiles.ts"
 import { check, clean, redact, relativePath } from "../shared/safety.ts"
-import { directory, overlaps, readFile, writeFile } from "./files.ts"
+import { directory, listFiles, overlaps, readFile, writeFile } from "./files.ts"
 import { Engine, type Job, initialStep, publicRun } from "./engine.ts"
 import { Store, uid } from "./store.ts"
 
@@ -70,6 +71,11 @@ export class Runtime implements Operations {
         webSearch: false,
         inheritHostConfig: false,
         models: {},
+        autoDetectOnStart: false,
+        autoActivateFailover: false,
+        autoRefreshQuota: false,
+        desktopNotifications: false,
+        defaultFolderWrite: false,
       }
     }
     const saved = this.store.find("failover", "default")
@@ -85,6 +91,11 @@ export class Runtime implements Operations {
       webSearch: saved?.webSearch ?? true,
       inheritHostConfig: saved?.inheritHostConfig ?? true,
       models: saved?.models ?? {},
+      autoDetectOnStart: saved?.autoDetectOnStart ?? true,
+      autoActivateFailover: saved?.autoActivateFailover ?? true,
+      autoRefreshQuota: saved?.autoRefreshQuota ?? true,
+      desktopNotifications: saved?.desktopNotifications ?? true,
+      defaultFolderWrite: saved?.defaultFolderWrite ?? true,
     }
   }
   private createSession(previous?: Session) {
@@ -117,6 +128,33 @@ export class Runtime implements Operations {
     this.store.put("settings", { id: "desktop", session: id })
     return session
   }
+  rename_session(id: string, name: string) {
+    check(
+      typeof name === "string" && name.trim().length > 0 && name.trim().length <= 60,
+      "세션 이름을 1~60자로 입력하세요.",
+    )
+    const session = { ...this.store.get("sessions", id), name: clean(name.trim()) }
+    this.store.put("sessions", session)
+    return session
+  }
+  delete_session(id: string) {
+    const session = this.store.get("sessions", id)
+    check(
+      !this.store.runs(session.id).some((r) => active.has(r.state) || r.state === "attention"),
+      "진행 중인 실행을 먼저 중지하세요.",
+    )
+    return this.store.transaction(() => {
+      this.store.deleteSession(session.id)
+      const remaining = this.store.list("sessions")
+      const current = this.store.find("settings", "desktop")?.session
+      if (!remaining.length) {
+        this.createSession(session)
+      } else if (current === session.id) {
+        this.store.put("settings", { id: "desktop", session: remaining[0].id })
+      }
+      return true
+    })
+  }
   overview() {
     return {
       selected: this.store.get("settings", "desktop").session,
@@ -147,6 +185,42 @@ export class Runtime implements Operations {
     const resource = { id: uid(), name: clean(name.trim()), write }
     this.store.put("resources", { ...resource, root })
     return resource
+  }
+  list_folder_files(resourceId: string) {
+    const folder = this.store.get("resources", resourceId)
+    return listFiles(folder)
+  }
+  set_folder_write(resourceId: string, write: boolean) {
+    check(typeof write === "boolean", "폴더 권한을 확인하세요.")
+    const folder = this.store.get("resources", resourceId)
+    const updated = { ...folder, write }
+    this.store.put("resources", updated)
+    return { id: updated.id, name: updated.name, write: updated.write }
+  }
+  delete_folder(resourceId: string) {
+    check(resourceId !== "demo", "기본 예제 폴더는 삭제할 수 없습니다.")
+    const folder = this.store.get("resources", resourceId)
+    const busy = this.store
+      .list("runs")
+      .some((r) => (active.has(r.state) || r.state === "attention") && Object.values(r.resources).some((f) => f.id === folder.id))
+    check(!busy, "이 폴더에서 진행 중인 작업을 먼저 마치세요.")
+    return this.store.transaction(() => {
+      for (const session of this.store.list("sessions")) {
+        if (session.resource === folder.id) {
+          this.store.put("sessions", { ...session, resource: "demo", files: ["sample.txt"] })
+        }
+      }
+      for (const wf of this.store.list("workflows")) {
+        if (Object.values(wf.links).includes(folder.id)) {
+          const nextLinks = Object.fromEntries(
+            Object.entries(wf.links).filter(([, target]) => target !== folder.id),
+          )
+          this.store.put("workflows", { ...wf, links: nextLinks })
+        }
+      }
+      this.store.remove("resources", folder.id)
+      return true
+    })
   }
   configure_session(id: string, resource: string, files: string[], settings: Preferences) {
     check(
@@ -333,10 +407,20 @@ export function dispatch(runtime: Runtime, method: string, args: unknown[]) {
       return runtime.new_session()
     case "select_session":
       return runtime.select_session(String(args[0]))
+    case "rename_session":
+      return runtime.rename_session(String(args[0]), String(args[1]))
+    case "delete_session":
+      return runtime.delete_session(String(args[0]))
     case "session":
       return runtime.session(...(args as Parameters<Operations["session"]>))
     case "configure_session":
       return runtime.configure_session(...(args as Parameters<Operations["configure_session"]>))
+    case "list_folder_files":
+      return runtime.list_folder_files(String(args[0]))
+    case "set_folder_write":
+      return runtime.set_folder_write(String(args[0]), args[1] === true)
+    case "delete_folder":
+      return runtime.delete_folder(String(args[0]))
     case "workflow":
       return runtime.workflow(String(args[0]))
     case "save_workflow":

@@ -95,6 +95,37 @@ export function Modal({
     </dialog>
   )
 }
+export function ToggleSwitch({
+  checked,
+  disabled = false,
+  label,
+  description,
+  onChange,
+}: {
+  checked: boolean
+  disabled?: boolean
+  label: string
+  description?: string
+  onChange: (next: boolean) => void
+}) {
+  return (
+    <label className={"toggle-row" + (disabled ? " is-disabled" : "")}>
+      <span className="toggle-copy">
+        <strong>{label}</strong>
+        {description && <small>{description}</small>}
+      </span>
+      <span className={"toggle-switch" + (checked ? " on" : "")}>
+        <input
+          type="checkbox"
+          checked={checked}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.checked)}
+        />
+        <i aria-hidden="true" />
+      </span>
+    </label>
+  )
+}
 export function ErrorLine({ text }: { text?: string }) {
   return text ? (
     <div role="alert" className="error">
@@ -105,4 +136,4 @@ export function ErrorLine({ text }: { text?: string }) {
 export function message(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
-export type Panel = "files" | "profiles" | "accounts" | "task" | "submit" | "updates" | "run"
+export type Panel = "files" | "profiles" | "accounts" | "settings" | "task" | "submit" | "updates" | "run"

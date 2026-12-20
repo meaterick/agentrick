@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, dialog, ipcMain, clipboard, shell, session } from "electron"
+import { app, BrowserWindow, Menu, Notification, dialog, ipcMain, clipboard, shell, session } from "electron"
 import { parseArgs } from "node:util"
 import { readFileSync, writeFileSync, statSync } from "node:fs"
 import path from "node:path"
@@ -15,6 +15,7 @@ import type {
   Browser,
   FailoverConfig,
   InstallableProvider,
+  Provider,
   RemoteProvider,
 } from "../shared/cloud.ts"
 import { directory } from "../core/files.ts"
@@ -43,6 +44,23 @@ let update: Release | undefined
 let installing = false
 let exiting = false
 
+function notifyDesktop(title: string, body: string) {
+  if (!Notification.isSupported()) return
+  if (runtime && runtime.failoverConfig().desktopNotifications === false) return
+  try {
+    const notice = new Notification({ title, body })
+    notice.on("click", () => {
+      if (!window || window.isDestroyed()) return
+      if (window.isMinimized()) window.restore()
+      window.show()
+      window.focus()
+    })
+    notice.show()
+  } catch {
+    // Ignore notification errors in headless/sandbox environments.
+  }
+}
+
 async function chooseFolder(local: Runtime) {
   const { filePaths, canceled } = await dialog.showOpenDialog(window, {
     title: "작업 폴더 선택",
@@ -50,13 +68,14 @@ async function chooseFolder(local: Runtime) {
   })
   if (canceled) return null
   const root = directory(filePaths[0])
+  const preferWrite = local.failoverConfig().defaultFolderWrite !== false
   const { response } = await dialog.showMessageBox(window, {
     type: "question",
     title: "폴더 승인",
     message: "작업 폴더에 허용할 권한을 선택하세요.",
     detail: root,
     buttons: ["읽기 전용", "읽기 및 쓰기", "취소"],
-    defaultId: 0,
+    defaultId: preferWrite ? 1 : 0,
     cancelId: 2,
   })
   if (response === 2) return null
@@ -71,6 +90,11 @@ async function request(local: Runtime, method: string, args: unknown[]) {
       const selected = local.store.get("resources", String(args[0]))
       const error = await shell.openPath(directory(selected.root))
       check(!error, "폴더를 열 수 없습니다.")
+      return
+    }
+    case "open_data_folder": {
+      const error = await shell.openPath(directory(local.data))
+      check(!error, "데이터 폴더를 열 수 없습니다.")
       return
     }
     case "import_graph": {
@@ -118,6 +142,15 @@ async function request(local: Runtime, method: string, args: unknown[]) {
       return router.poolStatus(args[0] === true)
     case "detect_accounts":
       return router.detectAccounts()
+    case "auto_sync":
+      return router.autoSync(typeof args[0] === "string" ? args[0] : undefined)
+    case "quick_connect":
+      return router.quickConnect(
+        args[0] as Provider,
+        typeof args[1] === "string" ? args[1] : undefined,
+      )
+    case "confirm_all_ready":
+      return router.confirmAllReady(typeof args[0] === "string" ? args[0] : undefined)
     case "clear_cooldown":
       return router.clearCooldown(String(args[0]))
     case "handoff_web":
@@ -218,6 +251,7 @@ async function openWindow() {
   router = new ProviderRouter(runtime, subscriptions, {
     codexBinary: executable,
     defaultBrowser: () => "default",
+    onNotify: notifyDesktop,
     confirmInstall: async (spec) => {
       const answer = await dialog.showMessageBox(window, {
         type: "question",
@@ -236,6 +270,9 @@ async function openWindow() {
     },
   })
   runtime.engine.direct = router.direct
+  runtime.engine.onAutoResume = () => {
+    notifyDesktop("Agentrick · 작업 자동 재개", "한도 갱신 시각이 되어 대기 중이던 AI 작업을 자동으로 재개했습니다.")
+  }
   runtime.engine.syncAutoResume()
   cloud = new CloudProfiles(runtime, {
     browsers: installedBrowsers(),

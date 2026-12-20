@@ -5,16 +5,19 @@ import type { Engine, Job } from "../core/engine.ts"
 import { readFile } from "../core/files.ts"
 import type { Runtime } from "../core/runtime.ts"
 import { uid, type CooldownRecord } from "../core/store.ts"
+import { active } from "../shared/model.ts"
 import {
   providers,
   type AccountAction,
   type AccountStatus,
   type AgentMode,
+  type AutoSyncResult,
   type Browser,
   type CliInstallResult,
   type FailoverConfig,
   type InstallableProvider,
   type Provider,
+  type QuickConnectResult,
   type ReasoningEffort,
   type RemoteControlState,
   type RemoteProvider,
@@ -67,6 +70,7 @@ export interface RouterOptions {
   retryDelayMs?: number
   confirmInstall?: (spec: CliInstallSpec) => Promise<boolean>
   installCli?: (provider: InstallableProvider, signal: AbortSignal) => Promise<CliInstallResult>
+  onNotify?: (title: string, body: string) => void
 }
 
 export class ProviderRouter {
@@ -81,6 +85,7 @@ export class ProviderRouter {
   private retryDelayMs: number
   private confirmInstall?: (spec: CliInstallSpec) => Promise<boolean>
   private runInstallCli: (provider: InstallableProvider, signal: AbortSignal) => Promise<CliInstallResult>
+  private onNotify?: (title: string, body: string) => void
 
   constructor(runtime: Runtime, codex: Subscriptions, opts?: RouterOptions) {
     this.runtime = runtime
@@ -97,6 +102,16 @@ export class ProviderRouter {
     this.confirmInstall = opts?.confirmInstall
     this.runInstallCli =
       opts?.installCli ?? ((provider, signal) => installOfficialCli(provider, { signal }))
+    this.onNotify = opts?.onNotify
+  }
+
+  private notify(title: string, body: string) {
+    if (this.getFailover().desktopNotifications === false) return
+    try {
+      this.onNotify?.(title, body)
+    } catch {
+      // Never break execution if desktop notification fails.
+    }
   }
 
   private get store() {
@@ -141,6 +156,26 @@ export class ProviderRouter {
       input.inheritHostConfig !== undefined
         ? Boolean(input.inheritHostConfig)
         : (prev.inheritHostConfig ?? true)
+    const autoDetectOnStart =
+      input.autoDetectOnStart !== undefined
+        ? Boolean(input.autoDetectOnStart)
+        : (prev.autoDetectOnStart ?? true)
+    const autoActivateFailover =
+      input.autoActivateFailover !== undefined
+        ? Boolean(input.autoActivateFailover)
+        : (prev.autoActivateFailover ?? true)
+    const autoRefreshQuota =
+      input.autoRefreshQuota !== undefined
+        ? Boolean(input.autoRefreshQuota)
+        : (prev.autoRefreshQuota ?? true)
+    const desktopNotifications =
+      input.desktopNotifications !== undefined
+        ? Boolean(input.desktopNotifications)
+        : (prev.desktopNotifications ?? true)
+    const defaultFolderWrite =
+      input.defaultFolderWrite !== undefined
+        ? Boolean(input.defaultFolderWrite)
+        : (prev.defaultFolderWrite ?? true)
 
     const models: Partial<Record<Provider, string>> = {}
     const rawModels = input.models ?? prev.models ?? {}
@@ -163,6 +198,11 @@ export class ProviderRouter {
       webSearch,
       inheritHostConfig,
       models,
+      autoDetectOnStart,
+      autoActivateFailover,
+      autoRefreshQuota,
+      desktopNotifications,
+      defaultFolderWrite,
     }
     this.store.put("failover", { id: "default", ...config })
     this.runtime.engine.syncAutoResume()
@@ -337,6 +377,78 @@ export class ProviderRouter {
     }
 
     return added
+  }
+
+  private maybeActivateAutoSwitch(sessionId?: string, allowNonEmpty = false): boolean {
+    if (!sessionId || this.getFailover().autoActivateFailover === false) return false
+    const session = this.store.find("sessions", sessionId)
+    if (!session || session.autoSwitch || session.cloudAccount) return false
+    if (this.store.runs(session.id).some((r) => active.has(r.state) || r.state === "attention")) return false
+    if (!allowNonEmpty && this.store.latestSeq(session.id) > 0) return false
+    const linked = new Set(this.getFailover().order)
+    if (!linked.size) return false
+    const nowSec = Math.floor(Date.now() / 1000)
+    const hasEligible = [...linked].some((id) => {
+      const cached = this.store.find("quotas", id)?.status
+      return !!cached?.signedIn && cached.confirmed && !cached.reason && !this.activeCooldown(id, nowSec)
+    })
+    if (!hasEligible) return false
+    this.store.put("sessions", { ...session, autoSwitch: true })
+    return true
+  }
+
+  async autoSync(sessionId?: string): Promise<AutoSyncResult> {
+    const added = await this.detectAccounts()
+    const pool = await this.poolStatus(true)
+    const activatedSession = this.maybeActivateAutoSwitch(sessionId, false)
+    return { added, pool, activatedSession }
+  }
+
+  async quickConnect(provider: Provider, sessionId?: string): Promise<QuickConnectResult> {
+    check(DIRECT_PROVIDERS.has(provider), "지원하지 않는 서비스입니다.")
+    const existing = this.store.list("accounts").filter((a) => a.provider === provider)
+    let account = existing.find((a) => !this.store.find("quotas", a.id)?.status.signedIn)
+    let created = false
+    if (!account) {
+      const base = providers[provider].name
+      let idx = existing.length + 1
+      let name = `${base} ${idx}`
+      while (existing.some((a) => a.name.toLowerCase() === name.toLowerCase())) {
+        idx++
+        name = `${base} ${idx}`
+      }
+      account = {
+        id: uid(),
+        provider,
+        name,
+        browser: this.defaultBrowser(),
+      }
+      this.store.put("accounts", account)
+      created = true
+    }
+    const status = await this.accountAction(account.id, "login")
+    const activatedSession =
+      status.signedIn && status.confirmed && !status.reason
+        ? this.maybeActivateAutoSwitch(sessionId, true)
+        : false
+    return { account, status, created, activatedSession }
+  }
+
+  async confirmAllReady(sessionId?: string): Promise<{ confirmed: number; activatedSession: boolean }> {
+    const pool = await this.poolStatus(false)
+    let confirmed = 0
+    for (const item of pool) {
+      if (item.signedIn && !item.reason && !item.confirmed) {
+        try {
+          const next = await this.accountAction(item.accountId, "confirm")
+          if (next.confirmed) confirmed++
+        } catch {
+          // Skip accounts that fail fresh billing verification.
+        }
+      }
+    }
+    const activatedSession = confirmed > 0 ? this.maybeActivateAutoSwitch(sessionId, true) : false
+    return { confirmed, activatedSession }
   }
 
   async poolStatus(refresh = false): Promise<AccountStatus[]> {
@@ -624,14 +736,18 @@ export class ProviderRouter {
           cap: isAgentMode ? AGENT_RESEED_HISTORY_CAP : RESEED_HISTORY_CAP,
         })
 
+        const fromLabel =
+          lastFailedLabel ||
+          (previousAccount && previousAccount.id !== account.id
+            ? `${providers[previousAccount.provider].name} · ${previousAccount.name}`
+            : "")
+
         if (retry === 0 && (switchingFromOther || reseededAfterExpiry) && (mode === "reseed" || mode === "delta")) {
           event("handoff", {
             profile: account.provider,
             accountId: account.id,
             accountName: account.name,
-            from:
-              lastFailedLabel ||
-              (previousAccount ? `${providers[previousAccount.provider].name} · ${previousAccount.name}` : ""),
+            from: fromLabel,
             to: label,
             mode,
             historyChars: handoff.historyChars,
@@ -641,6 +757,12 @@ export class ProviderRouter {
             hasPartial: !!partialText,
             hasGitState: !!workspaceState,
           })
+        }
+        if (retry === 0 && fromLabel && fromLabel !== label && (switchingFromOther || !!lastFailedLabel)) {
+          this.notify(
+            "Agentrick · AI 계정 자동 전환",
+            `${fromLabel} → ${label}로 자동 전환해 작업을 계속합니다.`,
+          )
         }
 
         const attemptId = uid()
@@ -844,6 +966,10 @@ export class ProviderRouter {
     if (exhaustedResets.length > 0) {
       const earliestReset = Math.min(...exhaustedResets)
       const resetLabel = formatResetClock(earliestReset)
+      this.notify(
+        "Agentrick · 모든 계정 한도 소진",
+        `가장 빠른 갱신 시각(${resetLabel})에 자동으로 작업을 재개합니다.`,
+      )
       throw new Stop(
         "waiting",
         `연동된 모든 AI 계정의 사용량이 소진되었습니다. 가장 빠른 갱신 시각(${resetLabel})에 자동으로 재개합니다.`,

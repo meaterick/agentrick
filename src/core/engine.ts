@@ -99,6 +99,7 @@ export class Engine {
     event: (kind: string, body: Entry["body"]) => void,
   ) => Promise<string>
   shouldAutoResume?: () => boolean
+  onAutoResume?: (job: Job) => void
   private jobs = new Map<string, Scheduled>()
   private busy = new Set<Promise<void>>()
   private writers = new Set<string>()
@@ -161,6 +162,7 @@ export class Engine {
       try {
         this.store.append(latest, "auto_resume", { resumeAt: targetAt })
         this.control(latest.id, "resume")
+        this.onAutoResume?.(latest)
       } catch {
         // Ignore if session became busy or job state changed concurrently.
       }

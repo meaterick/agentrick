@@ -144,3 +144,98 @@ export function diff(name: string, before: string | null, after: string): Change
     diff: patch ?? "변경량이 많아 비교 시간이 초과되었습니다.",
   }
 }
+
+const IGNORED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  "release",
+  ".next",
+  ".nuxt",
+  ".cache",
+  ".turbo",
+  "coverage",
+  "out",
+  "target",
+  "__pycache__",
+  ".venv",
+  "venv",
+])
+
+const BINARY_EXTS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".ico",
+  ".bmp",
+  ".pdf",
+  ".zip",
+  ".tar",
+  ".gz",
+  ".7z",
+  ".rar",
+  ".exe",
+  ".dll",
+  ".so",
+  ".dylib",
+  ".woff",
+  ".woff2",
+  ".ttf",
+  ".otf",
+  ".mp4",
+  ".mp3",
+  ".wav",
+  ".mov",
+  ".wasm",
+  ".node",
+  ".sqlite",
+  ".sqlite3",
+  ".db",
+  ".lockb",
+])
+
+const SENSITIVE_NAME =
+  /(?:^\.env(?:\.|$)|\.(?:pem|key|p12|pfx|crt|jks)$|^id_(?:rsa|ed25519|ecdsa)|credentials|secret)/i
+
+export function listFiles(resource: Folder, maxFiles = 200, maxDepth = 4): string[] {
+  const root = directory(resource.root)
+  const results: string[] = []
+
+  function walk(current: string, prefix: string, depth: number) {
+    if (results.length >= maxFiles || depth > maxDepth) return
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true })
+    } catch {
+      return
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      if (results.length >= maxFiles) break
+      if (entry.isSymbolicLink()) continue
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        if (IGNORED_DIRS.has(entry.name)) continue
+        walk(path.join(current, entry.name), rel, depth + 1)
+        continue
+      }
+      if (!entry.isFile()) continue
+      if (SENSITIVE_NAME.test(entry.name)) continue
+      if (BINARY_EXTS.has(path.extname(entry.name).toLowerCase())) continue
+      try {
+        const stat = fs.lstatSync(path.join(current, entry.name))
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1 || stat.size > 262144) continue
+        results.push(relativePath(rel))
+      } catch {
+        // Ignore restricted or invalid relative paths.
+      }
+    }
+  }
+
+  walk(root, "", 0)
+  return results
+}
+

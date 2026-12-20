@@ -1490,4 +1490,171 @@ test("one-click official CLI installer uses hardcoded vendor scripts, enforces c
   await assert.rejects(router.installCli("codex" as "claude"), /지원하지 않는/)
 })
 
+test("autopilot autoSync, quickConnect, confirmAllReady, desktop notifications, and folder/session GUI APIs work safely", async (t) => {
+  const folder = mkdtempSync(path.join(tmpdir(), "agentrick autopilot "))
+  const rawProjectDir = path.join(folder, "proj")
+  mkdirSync(path.join(rawProjectDir, "src"), { recursive: true })
+  const projectDir = directory(rawProjectDir)
+  mkdirSync(path.join(projectDir, "node_modules", "pkg"), { recursive: true })
+  mkdirSync(path.join(projectDir, ".git"), { recursive: true })
+  writeFileSync(path.join(projectDir, "README.md"), "# Project\n")
+  writeFileSync(path.join(projectDir, "src", "index.ts"), "export const x = 1\n")
+  writeFileSync(path.join(projectDir, ".env"), "API_KEY=do_not_list\n")
+  writeFileSync(path.join(projectDir, "node_modules", "pkg", "index.js"), "ignored\n")
+  writeFileSync(path.join(projectDir, ".git", "HEAD"), "ref: refs/heads/main\n")
+  writeFileSync(path.join(projectDir, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+
+  const app = new Runtime(path.join(folder, "data"))
+  t.after(async () => {
+    await app.close()
+    rmSync(folder, { force: true, recursive: true, maxRetries: 5 })
+  })
+
+  // 1. Visual file picker & folder permission/deletion APIs
+  const registered = app.register(projectDir, "내 프로젝트", false)
+  assert.equal(registered.write, false)
+  const listed = app.list_folder_files(registered.id)
+  assert.deepEqual(listed, ["README.md", "src/index.ts"])
+  const toggled = app.set_folder_write(registered.id, true)
+  assert.equal(toggled.write, true)
+  assert.equal(app.overview().resources.find((r) => r.id === registered.id)?.write, true)
+
+  // 2. Session rename & delete APIs
+  const s1 = app.overview().selected
+  const renamed = app.rename_session(s1, "백엔드 리팩터링")
+  assert.equal(renamed.name, "백엔드 리팩터링")
+  const s2 = app.new_session()
+  app.configure_session(s2.id, registered.id, ["README.md"], s2.profiles)
+  assert.equal(app.delete_folder(registered.id), true)
+  assert.equal(app.session(s2.id).session.resource, "demo")
+  assert.throws(() => app.delete_folder("demo"), /기본 예제 폴더/)
+  assert.equal(app.delete_session(s2.id), true)
+  assert.equal(app.delete_session(s1), true)
+  // Deleting the final session automatically creates a fresh session so UI never breaks.
+  assert.equal(app.overview().sessions.length, 1)
+
+  // 3. Automation config persistence, quickConnect, confirmAllReady, autoSync, and notifications
+  const currentSession = app.overview().selected
+  const notifications: { title: string; body: string }[] = []
+  let claudeSignedIn = false
+  let claudeExhausted = false
+  const subs = new Subscriptions(app.store, app.data, async () => ({}) as Rpc, async () => {})
+  const router = new ProviderRouter(app, subs, {
+    defaultBrowser: () => "default",
+    onNotify: (title, body) => notifications.push({ title, body }),
+    claude: {
+      inspect: async (account) => {
+        const confirmed = app.store.list("approvals").some((a) => a.id === account.id && a.identity === "id_cl")
+        return {
+          identity: claudeSignedIn ? "id_cl" : "",
+          status: {
+            signedIn: claudeSignedIn,
+            cliInstalled: true,
+            cliSource: "system",
+            confirmed,
+            reason: claudeSignedIn ? "" : "로그인이 필요합니다.",
+          },
+        }
+      },
+      login: async () => {
+        claudeSignedIn = true
+        return {
+          identity: "id_cl",
+          status: {
+            signedIn: true,
+            cliInstalled: true,
+            cliSource: "system",
+            confirmed: false,
+            reason: "",
+          },
+        }
+      },
+      logout: async () => ({ signedIn: false, confirmed: false, reason: "" }),
+      turn: async () => {
+        if (claudeExhausted) {
+          throw new Stop("quota", "Claude limit reached", Math.floor(Date.now() / 1000) + 1800)
+        }
+        return { text: "claude ok" }
+      },
+    },
+    gemini: {
+      inspect: async (account) => {
+        const confirmed = app.store.list("approvals").some((a) => a.id === account.id && a.identity === "id_gm")
+        return {
+          identity: "id_gm",
+          status: {
+            signedIn: true,
+            cliInstalled: true,
+            cliSource: "system",
+            cliFlavor: "agy",
+            confirmed,
+            remaining: [88],
+            reason: "",
+          },
+        }
+      },
+      detectHost: async () => ({
+        identity: "id_gm",
+        status: {
+          signedIn: true,
+          cliInstalled: true,
+          cliSource: "system",
+          cliFlavor: "agy",
+          confirmed: false,
+          remaining: [88],
+          reason: "",
+        },
+      }),
+      login: async () => {
+        throw new Error("unused")
+      },
+      logout: async () => ({ signedIn: false, confirmed: false, reason: "" }),
+      turn: async ({ onDelta }) => {
+        onDelta("gemini continued")
+        return { text: "gemini continued" }
+      },
+    },
+  })
+  app.engine.direct = router.direct
+
+  // quickConnect auto-creates Claude account and signs in without manual profile wizard
+  const qc = await router.quickConnect("claude", currentSession)
+  assert.equal(qc.created, true)
+  assert.equal(qc.status.signedIn, true)
+  assert.equal(qc.status.confirmed, false)
+
+  // autoSync detects host Antigravity(agy) CLI automatically
+  const synced = await router.autoSync(currentSession)
+  assert.equal(synced.added.length, 1)
+  assert.equal(synced.added[0].provider, "gemini")
+  // Neither account is billing-confirmed yet, so empty session stays untouched.
+  assert.equal(synced.activatedSession, false)
+
+  // confirmAllReady activates both accounts in 1 click AND auto-enables autoSwitch on the empty session!
+  const confirmed = await router.confirmAllReady(currentSession)
+  assert.equal(confirmed.confirmed, 2)
+  assert.equal(confirmed.activatedSession, true)
+  assert.equal(app.session(currentSession).session.autoSwitch, true)
+
+  // Save automation toggles and verify persistence
+  const savedCfg = router.saveFailover({
+    ...router.getFailover(),
+    models: { claude: "claude-opus-4-6", gemini: "gemini-3.1-pro" },
+    defaultFolderWrite: false,
+    autoRefreshQuota: false,
+    desktopNotifications: true,
+  })
+  assert.equal(savedCfg.models?.claude, "claude-opus-4-6")
+  assert.equal(savedCfg.defaultFolderWrite, false)
+  assert.equal(savedCfg.autoRefreshQuota, false)
+
+  // Trigger Claude quota -> Gemini handoff and verify desktop notification fires!
+  claudeExhausted = true
+  const runId = app.send(currentSession, "작업을 이어서 진행해 줘")
+  const finished = await waitRun(app, currentSession, runId)
+  assert.equal(finished.state, "complete")
+  assert.ok(notifications.some((n) => n.title.includes("자동 전환") && n.body.includes("Gemini")))
+})
+
+
 

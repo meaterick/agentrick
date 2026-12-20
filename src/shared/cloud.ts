@@ -112,6 +112,22 @@ export interface FailoverConfig {
   webSearch?: boolean
   inheritHostConfig?: boolean
   models?: Partial<Record<Provider, string>>
+  autoDetectOnStart?: boolean
+  autoActivateFailover?: boolean
+  autoRefreshQuota?: boolean
+  desktopNotifications?: boolean
+  defaultFolderWrite?: boolean
+}
+export interface QuickConnectResult {
+  account: WebAccount
+  status: Subscription
+  created: boolean
+  activatedSession?: boolean
+}
+export interface AutoSyncResult {
+  added: WebAccount[]
+  pool: AccountStatus[]
+  activatedSession: boolean
 }
 export interface AccountStatus extends Subscription {
   accountId: string
@@ -161,6 +177,9 @@ export interface CloudOperations {
   failover_select: (session: string, enabled: boolean) => void
   pool_status: (refresh?: boolean) => AccountStatus[]
   detect_accounts: () => WebAccount[]
+  auto_sync: (sessionId?: string) => AutoSyncResult
+  quick_connect: (provider: Provider, sessionId?: string) => QuickConnectResult
+  confirm_all_ready: (sessionId?: string) => { confirmed: number; activatedSession: boolean }
   clear_cooldown: (id: string) => void
   handoff_web: (session: string, account: string) => void
   workspace_capabilities: (session: string) => WorkspaceCapabilities

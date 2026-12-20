@@ -157,6 +157,11 @@ export class Store {
       this.put("failover", { ...config, order: config.order.filter((item) => item !== id) })
     }
   }
+  deleteSession(id: string) {
+    this.db.prepare("DELETE FROM events WHERE session=?").run(id)
+    this.db.prepare("DELETE FROM records WHERE kind='runs' AND json_extract(body,'$.session')=?").run(id)
+    this.db.prepare("DELETE FROM records WHERE kind='sessions' AND id=?").run(id)
+  }
   append(job: Pick<Job, "id" | "session">, kind: string, body: Entry["body"]) {
     this.db
       .prepare("INSERT INTO events(session,run,kind,body,stamp) VALUES (?,?,?,?,?)")

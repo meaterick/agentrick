@@ -19,12 +19,15 @@ import {
   Sun,
   Moon,
   PanelLeft,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   Settings2,
+  Sliders,
   Square,
   SquarePen,
+  Trash2,
   Workflow,
   X,
   ArrowRightLeft,
@@ -40,7 +43,13 @@ import {
 import { catalog } from "../shared/profiles.ts"
 import { call, IconButton, message, type Panel } from "./common.tsx"
 import { Accounts, TaskLink, ServiceMark, SubmitCloud } from "./cloud.tsx"
-import { providers } from "../shared/cloud.ts"
+import {
+  providers,
+  type AccountStatus,
+  type AgentMode,
+  type FailoverConfig,
+  type ReasoningEffort,
+} from "../shared/cloud.ts"
 import { Settings } from "./settings.tsx"
 import { ConversationLog, RunHistory } from "./conversation.tsx"
 import { Editor } from "./editor.tsx"
@@ -80,9 +89,13 @@ function App() {
   const [error, setError] = useState("")
   const [sending, setSending] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [pool, setPool] = useState<AccountStatus[]>([])
+  const [renamingId, setRenamingId] = useState<string>()
+  const [renameText, setRenameText] = useState("")
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
   const search = useRef<HTMLInputElement>(null)
   const prompt = useRef<HTMLTextAreaElement>(null)
+  const syncedOnStart = useRef(false)
   const [revision, setRevision] = useState(0)
   const sessionId = overview?.selected
   const session = overview?.sessions.find((s) => s.id === sessionId)
@@ -104,6 +117,10 @@ function App() {
   const text = sessionId ? (drafts[sessionId] ?? "") : ""
   const cursor = useRef(0)
   const recall = useRef(0)
+  const applyTheme = useCallback((nextDark: boolean) => {
+    localStorage.setItem("terminal-theme", nextDark ? "dark" : "light")
+    setDark(nextDark)
+  }, [])
   const openAccounts = useCallback((tab?: "auto") => {
     setAccountsTab(tab)
     setPanel("accounts")
@@ -112,6 +129,11 @@ function App() {
     const next = await call("overview")
     setOverview(next)
     setRevision((value) => value + 1)
+    if (!next.remote) {
+      void call("pool_status", false)
+        .then(setPool)
+        .catch(() => {})
+    }
   }, [])
   const attempt = useCallback(async (work: () => Promise<void>) => {
     try {
@@ -122,12 +144,57 @@ function App() {
     }
   }, [])
 
+  const patchFailover = useCallback(
+    (patch: Partial<FailoverConfig>) => {
+      if (!overview) return
+      void attempt(async () => {
+        await call("failover_save", { ...overview.failover, ...patch })
+        await refresh()
+      })
+    },
+    [overview, attempt, refresh],
+  )
+
   useEffect(() => {
     void attempt(async () => {
       await refresh()
       setVersion(await call("version"))
     })
   }, [refresh, attempt])
+
+  // Background startup auto-detect & sync (non-blocking, skips offline remote mode and respects setting).
+  useEffect(() => {
+    if (!overview || overview.remote || syncedOnStart.current) return
+    syncedOnStart.current = true
+    if (overview.failover.autoDetectOnStart === false) return
+    void call("auto_sync", overview.selected)
+      .then(async (res) => {
+        setPool(res.pool)
+        if (res.added.length || res.activatedSession) {
+          await refresh()
+        }
+      })
+      .catch(() => {})
+  }, [overview, refresh])
+
+  // Periodic background quota & cooldown refresh every 5 minutes when idle.
+  useEffect(() => {
+    if (
+      !overview ||
+      overview.remote ||
+      overview.failover.autoRefreshQuota === false ||
+      !overview.failover.order.length
+    ) {
+      return
+    }
+    const timer = window.setInterval(() => {
+      if (busy) return
+      void call("pool_status", true)
+        .then(setPool)
+        .catch(() => {})
+    }, 300_000)
+    return () => window.clearInterval(timer)
+  }, [overview?.remote, overview?.failover.autoRefreshQuota, overview?.failover.order.length, busy])
 
   useEffect(() => {
     if (!paused?.resumeAt) return
@@ -211,6 +278,10 @@ function App() {
         setExpanded(true)
         requestAnimationFrame(() => search.current?.focus())
       }
+      if (event.key === ",") {
+        event.preventDefault()
+        setPanel("settings")
+      }
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
@@ -228,8 +299,9 @@ function App() {
   }
   const commands: Record<string, [string, () => void]> = {
     "/login": ["계정 연결", () => openAccounts()],
-    "/auto": ["통합 자동 전환 및 에이전트 설정", () => openAccounts("auto")],
-    "/mode": ["에이전트 실행 모드 (자동·편집·계획·전체·대화)", () => openAccounts("auto")],
+    "/auto": ["통합 자동 전환 및 4대 AI 원클릭 허브", () => openAccounts("auto")],
+    "/settings": ["환경 설정 (자동화·실행 모드·모델·폴더)", () => setPanel("settings")],
+    "/mode": ["에이전트 실행 모드 · 모델 설정", () => setPanel("settings")],
     "/connect": ["Claude / Antigravity 원격 제어(Connect) · MCP", () => openAccounts("auto")],
     "/terminal": [
       "현재 프로젝트에서 네이티브 CLI 터미널 열기",
@@ -240,7 +312,7 @@ function App() {
         })
       },
     ],
-    "/model": ["실행 프로필 선택", () => (account || autoSwitch ? openAccounts(autoSwitch ? "auto" : undefined) : setPanel("profiles"))],
+    "/model": ["실행 프로필 · 서비스별 모델 선택", () => (account || autoSwitch ? setPanel("settings") : setPanel("profiles"))],
     "/usage": ["사용량과 구독 정보", () => openAccounts(autoSwitch ? "auto" : undefined)],
     "/new": ["새 세션", () => void newSession()],
     "/clear": ["새 세션에서 시작", () => void newSession()],
@@ -369,9 +441,20 @@ function App() {
   const folderName = resource?.id === "demo" ? "예제 프로젝트" : resource?.name
   const model = catalog[session.profiles.order[0]]?.name ?? session.profiles.order[0]
   const accountById = new Map(overview.accounts.map((item) => [item.id, item]))
+  const poolById = new Map(pool.map((item) => [item.accountId, item]))
   const linkedAccounts = overview.failover.order
     .map((id) => accountById.get(id))
     .filter((item): item is NonNullable<typeof item> => !!item)
+  const readyPoolCount = overview.failover.order.filter((id) => poolById.get(id)?.eligible).length
+  const activePool = activeAutoAccount
+    ? poolById.get(activeAutoAccount.id)
+    : linkedAccounts.length
+      ? poolById.get(linkedAccounts[0].id)
+      : undefined
+  const activeQuotaPct =
+    activePool?.remaining && activePool.remaining.length > 0
+      ? Math.min(...activePool.remaining)
+      : undefined
   const webHandoffAccount = overview.accounts.find((a) => providers[a.provider].cloud)
   const filtered = overview.sessions.filter((s) => s.name.toLowerCase().includes(query.toLowerCase()))
   const selectExample = async () => {
@@ -381,6 +464,15 @@ function App() {
     await refresh()
     updateText(`sample.txt를 수정하고 ${filename} 파일을 만든 뒤, 다음 모델에 작업을 인계해 줘.`)
     prompt.current?.focus()
+  }
+  const commitRename = (id: string) => {
+    const trimmed = renameText.trim()
+    setRenamingId(undefined)
+    if (!trimmed) return
+    void attempt(async () => {
+      await call("rename_session", id, trimmed)
+      await refresh()
+    })
   }
 
   return (
@@ -424,12 +516,10 @@ function App() {
             <IconButton
               icon={dark ? Sun : Moon}
               title="화면 테마 바꾸기"
-              click={() => {
-                localStorage.setItem("terminal-theme", dark ? "light" : "dark")
-                setDark(!dark)
-              }}
+              click={() => applyTheme(!dark)}
             />
           )}
+          <IconButton icon={Sliders} title="환경 설정 (Ctrl + ,)" click={() => setPanel("settings")} />
           <IconButton
             icon={Settings2}
             title="실행 프로필"
@@ -447,10 +537,15 @@ function App() {
             워크플로
             <ChevronRight />
           </button>
-          <button className="provider-button" onClick={() => openAccounts()}>
+          <button className="provider-button" onClick={() => openAccounts("auto")}>
             <Cloud />
             계정 및 클라우드
             <ChevronRight />
+          </button>
+          <button className="provider-button" onClick={() => setPanel("settings")}>
+            <Sliders />
+            환경 설정
+            <kbd>Ctrl ,</kbd>
           </button>
           <div className="side-separator" />
           <div className="finder">
@@ -469,23 +564,66 @@ function App() {
           </div>
           <h4>최근 세션</h4>
           <nav>
-            {filtered.map((item) => (
-              <button
-                key={item.id}
-                className={!editor && item.id === sessionId ? "chosen" : ""}
-                onClick={() => showSession(item.id)}
-              >
-                {item.autoSwitch ? (
-                  <ArrowRightLeft />
-                ) : item.cloudAccount && accountById.has(item.cloudAccount) ? (
-                  <ServiceMark provider={accountById.get(item.cloudAccount)!.provider} />
-                ) : (
-                  <MessageSquare />
-                )}
-                <span>{item.name === "New session" ? "새 세션" : item.name}</span>
-                {item.id === sessionId && busy && <i className="pulse" />}
-              </button>
-            ))}
+            {filtered.map((item) => {
+              const display = item.name === "New session" ? "새 세션" : item.name
+              if (renamingId === item.id) {
+                return (
+                  <div key={item.id} className="session-rename">
+                    <input
+                      autoFocus
+                      value={renameText}
+                      maxLength={60}
+                      onChange={(e) => setRenameText(e.target.value)}
+                      onBlur={() => commitRename(item.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") commitRename(item.id)
+                        if (e.key === "Escape") setRenamingId(undefined)
+                      }}
+                    />
+                  </div>
+                )
+              }
+              return (
+                <div key={item.id} className="session-row">
+                  <button
+                    className={!editor && item.id === sessionId ? "chosen" : ""}
+                    onClick={() => showSession(item.id)}
+                  >
+                    {item.autoSwitch ? (
+                      <ArrowRightLeft />
+                    ) : item.cloudAccount && accountById.has(item.cloudAccount) ? (
+                      <ServiceMark provider={accountById.get(item.cloudAccount)!.provider} />
+                    ) : (
+                      <MessageSquare />
+                    )}
+                    <span>{display}</span>
+                    {item.id === sessionId && busy && <i className="pulse" />}
+                  </button>
+                  {!(item.id === sessionId && busy) && (
+                    <span className="session-row-actions">
+                      <IconButton
+                        icon={Pencil}
+                        title="세션 이름 바꾸기"
+                        click={() => {
+                          setRenamingId(item.id)
+                          setRenameText(display)
+                        }}
+                      />
+                      <IconButton
+                        icon={Trash2}
+                        title="세션 삭제"
+                        click={() =>
+                          void attempt(async () => {
+                            await call("delete_session", item.id)
+                            await refresh()
+                          })
+                        }
+                      />
+                    </span>
+                  )}
+                </div>
+              )
+            })}
             {!filtered.length && <p>일치하는 세션이 없습니다.</p>}
           </nav>
           <div className="side-footer">
@@ -508,7 +646,9 @@ function App() {
               </span>
               <small>
                 {autoSwitch
-                  ? `연동 ${linkedAccounts.length}개`
+                  ? activeQuotaPct !== undefined
+                    ? `${activeQuotaPct}% · ${linkedAccounts.length}개`
+                    : `연동 ${linkedAccounts.length}개`
                   : web
                     ? "공식 웹"
                     : session.direct
@@ -667,7 +807,7 @@ function App() {
                             ))}
                             <span>
                               {activeAutoAccount
-                                ? `${providers[activeAutoAccount.provider].name} 사용 중`
+                                ? `${providers[activeAutoAccount.provider].name}${activeQuotaPct !== undefined ? ` · ${activeQuotaPct}%` : ""}`
                                 : `자동 전환 (${linkedAccounts.length})`}
                             </span>
                           </>
@@ -684,28 +824,52 @@ function App() {
                         <ChevronDown />
                       </button>
                       <span className="divider" />
-                      <button
-                        title="실행 모드 · MCP · 원격 제어(Connect) 설정"
-                        onClick={() => openAccounts("auto")}
+                      <select
+                        className="composer-select"
+                        aria-label="실행 모드"
+                        title="실행 모드 바로 바꾸기"
+                        disabled={busy}
+                        value={
+                          !resource?.write &&
+                          ["auto", "accept-edits", "full-auto"].includes(overview.failover.agentMode ?? "auto")
+                            ? "plan"
+                            : (overview.failover.agentMode ?? "auto")
+                        }
+                        onChange={(e) => patchFailover({ agentMode: e.target.value as AgentMode })}
                       >
-                        <Settings2 />
-                        {(() => {
-                          const mode = overview.failover.agentMode ?? "auto"
-                          if (!resource?.write && ["auto", "accept-edits", "full-auto"].includes(mode)) {
-                            return "계획 (읽기 전용)"
-                          }
-                          return (
-                            {
-                              auto: "자동 에이전트",
-                              "accept-edits": "편집 허용",
-                              plan: "계획·읽기",
-                              "full-auto": "전체 허용",
-                              chat: "텍스트만",
-                            }[mode] ?? "자동 에이전트"
-                          )
-                        })()}
-                      </button>
+                        <option value="auto" disabled={!resource?.write}>
+                          자동 에이전트
+                        </option>
+                        <option value="accept-edits" disabled={!resource?.write}>
+                          편집 허용
+                        </option>
+                        <option value="plan">계획·읽기</option>
+                        <option value="full-auto" disabled={!resource?.write}>
+                          전체 허용
+                        </option>
+                        <option value="chat">텍스트만</option>
+                      </select>
+                      <select
+                        className="composer-select"
+                        aria-label="추론 강도"
+                        title="추론 강도 (Effort) 바로 바꾸기"
+                        disabled={busy}
+                        value={overview.failover.effort ?? ""}
+                        onChange={(e) => patchFailover({ effort: e.target.value as ReasoningEffort })}
+                      >
+                        <option value="">추론: 기본</option>
+                        <option value="low">추론: Low</option>
+                        <option value="medium">추론: Medium</option>
+                        <option value="high">추론: High</option>
+                        <option value="max">추론: Max</option>
+                      </select>
                       <span className="spacer" />
+                      <IconButton
+                        icon={Sliders}
+                        title="환경 설정 (자동화·모델·폴더)"
+                        disabled={busy}
+                        click={() => setPanel("settings")}
+                      />
                       {linkedAccounts.length > 0 && (
                         <IconButton
                           icon={Terminal}
@@ -806,13 +970,28 @@ function App() {
               </div>
               {empty && !account && !autoSwitch && (
                 <div className="quick">
-                  <button onClick={() => openAccounts("auto")}>
-                    <ArrowRightLeft />
-                    AI 자동 전환 연동
-                  </button>
-                  <button onClick={() => openAccounts()}>
-                    <Cloud />
-                    계정 연결
+                  {readyPoolCount > 0 ? (
+                    <button
+                      className="primary-quick"
+                      onClick={() =>
+                        void attempt(async () => {
+                          await call("failover_select", session.id, true)
+                          await refresh()
+                        })
+                      }
+                    >
+                      <ArrowRightLeft />
+                      연동된 AI {readyPoolCount}개로 바로 시작
+                    </button>
+                  ) : (
+                    <button onClick={() => openAccounts("auto")}>
+                      <ArrowRightLeft />
+                      AI 자동 전환 연동
+                    </button>
+                  )}
+                  <button onClick={() => setPanel("settings")}>
+                    <Sliders />
+                    환경 설정
                   </button>
                   <button
                     onClick={() => {
@@ -935,9 +1114,11 @@ function App() {
             overview={overview}
             session={session}
             version={version}
+            dark={dark}
+            onThemeChange={applyTheme}
             workflow={flow}
             close={() => setPanel(undefined)}
-            accounts={() => openAccounts()}
+            accounts={(tab) => openAccounts(tab)}
             refresh={refresh}
             started={started}
           />

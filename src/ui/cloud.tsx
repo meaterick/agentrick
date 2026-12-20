@@ -7,9 +7,11 @@ import {
   BookOpen,
   Check,
   Cloud,
+  Copy,
   Download,
   ExternalLink,
   Globe,
+  GripVertical,
   Link2,
   Monitor,
   Plus,
@@ -89,6 +91,8 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
   const [usage, setUsage] = useState<Subscription>()
   const [authorizing, setAuthorizing] = useState(false)
   const [installingCli, setInstallingCli] = useState<InstallableProvider | null>(null)
+  const [connectingProvider, setConnectingProvider] = useState<Provider | null>(null)
+  const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [pool, setPool] = useState<AccountStatus[]>([])
   const [poolBusy, setPoolBusy] = useState(false)
   const [config, setConfig] = useState<FailoverConfig>(failover)
@@ -188,6 +192,16 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
       try {
         const result = await call("cli_account", targetId, action)
         if (targetId === selected) setUsage(result)
+        if (
+          action === "confirm" &&
+          result.confirmed &&
+          config.autoActivateFailover !== false &&
+          !session.autoSwitch &&
+          !session.cloudAccount
+        ) {
+          await call("failover_select", session.id, true).catch(() => {})
+          setStatus("활성화를 완료하고 현재 세션에 통합 자동 전환을 자동 적용했습니다.")
+        }
         await refresh()
         await loadPool(false)
         if (
@@ -225,7 +239,12 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
       const active = caps?.remoteControl[target]?.running
       const next = await call("remote_control", target, active ? "stop" : "start", session.id)
       await loadPool(false)
-      setStatus(next.url ? `원격 제어 연결 주소: ${next.url}` : next.message || "원격 제어 상태를 갱신했습니다.")
+      if (next.url) {
+        void navigator.clipboard?.writeText(next.url).catch(() => {})
+        setStatus(`원격 제어 연결 주소(클립보드 복사됨): ${next.url}`)
+      } else {
+        setStatus(next.message || "원격 제어 상태를 갱신했습니다.")
+      }
     })
 
   const openTerminal = (accountId?: string) =>
@@ -255,6 +274,43 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
       }
     })
 
+  const quickConnect = (target: Provider) =>
+    doWork(async () => {
+      setConnectingProvider(target)
+      try {
+        const res = await call("quick_connect", target, session.id)
+        await refresh()
+        await loadPool(false)
+        if (res.status.signedIn && !res.status.reason && !res.status.confirmed) {
+          setStatus(
+            `${providers[target].name}(${res.account.name}) 로그인을 완료했습니다. 아래 활성화 버튼을 눌러 자동 전환을 켜세요.`,
+          )
+        } else if (res.activatedSession) {
+          setStatus(
+            `${providers[target].name}(${res.account.name}) 연결을 완료하고 현재 세션에 자동 전환을 적용했습니다.`,
+          )
+        } else if (res.status.signedIn) {
+          setStatus(`${providers[target].name}(${res.account.name}) 계정을 연동했습니다.`)
+        } else {
+          setStatus(res.status.reason || "브라우저에서 로그인을 완료한 뒤 다시 확인하세요.")
+        }
+      } finally {
+        setConnectingProvider(null)
+      }
+    })
+
+  const confirmAll = () =>
+    doWork(async () => {
+      const res = await call("confirm_all_ready", session.id)
+      await refresh()
+      await loadPool(false)
+      setStatus(
+        res.confirmed > 0
+          ? `${res.confirmed}개 계정을 일괄 활성화했습니다.${res.activatedSession ? " 현재 세션에 자동 전환을 적용했습니다." : ""}`
+          : "추가로 활성화할 계정이 없습니다.",
+      )
+    })
+
   const saveConfig = (next: FailoverConfig) =>
     doWork(async () => {
       const saved = await call("failover_save", next)
@@ -269,6 +325,15 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
     void saveConfig({ ...config, order: nextOrder })
   }
 
+  const dropOrder = (fromIndex: number, toIndex: number) => {
+    if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return
+    const nextOrder = [...config.order]
+    const [moved] = nextOrder.splice(fromIndex, 1)
+    if (!moved) return
+    nextOrder.splice(toIndex, 0, moved)
+    void saveConfig({ ...config, order: nextOrder })
+  }
+
   const toggleInOrder = (id: string, include: boolean) => {
     const nextOrder = include
       ? config.order.includes(id)
@@ -280,13 +345,13 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
 
   const detectClis = () =>
     doWork(async () => {
-      const added = await call("detect_accounts")
+      const res = await call("auto_sync", session.id)
       await refresh()
-      await loadPool(true)
+      await loadPool(false)
       setStatus(
-        added.length
-          ? `${added.map((a) => a.name).join(", ")} 계정을 자동으로 연동했습니다.`
-          : "기존 계정과 로컬 CLI 상태를 새로고침했습니다.",
+        res.added.length
+          ? `${res.added.map((a) => a.name).join(", ")} 계정을 자동으로 연동했습니다.${res.activatedSession ? " 현재 세션에 자동 전환을 적용했습니다." : ""}`
+          : `기존 계정과 로컬 CLI 사용량을 최신화했습니다.${res.activatedSession ? " 현재 세션에 자동 전환을 적용했습니다." : ""}`,
       )
     })
 
@@ -380,15 +445,107 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                 <span className="spacer" />
               </div>
               <p>
-                로그인·확인한 Claude, Codex(GPT), Gemini 계정을 지정한 순서로 연동합니다. 현재 계정의 사용량이
-                다 되면 최근 대화 문맥을 다음 계정으로 자동 인계해 작업을 계속하고, 모두 소진되면 가장 빠른
-                갱신 시각에 자동 재개합니다.
+                Claude, Codex(GPT), Antigravity(Gemini), Command Code를 원클릭으로 설치·로그인하고 연동합니다.
+                한 계정의 사용량이 다 되면 문맥을 다음 계정으로 자동 인계하며, 모두 소진되면 가장 빠른 갱신
+                시각에 자동 재개합니다.
               </p>
+              <div className="quick-connect-grid">
+                {(["claude", "codex", "gemini", "command"] as Provider[]).map((prov) => {
+                  const provItems = pool.filter((item) => item.provider === prov)
+                  const readyItem = provItems.find((item) => item.eligible)
+                  const pendingItem = provItems.find(
+                    (item) => item.signedIn && !item.reason && !item.confirmed,
+                  )
+                  const cliReady =
+                    prov === "codex"
+                      ? true
+                      : prov === "gemini"
+                        ? !!caps?.clis.gemini.installed
+                        : !!caps?.clis[prov].installed
+                  const isInstalling = installingCli === prov
+                  const isConnecting = connectingProvider === prov
+                  const minRem =
+                    readyItem?.remaining && readyItem.remaining.length > 0
+                      ? Math.min(...readyItem.remaining)
+                      : undefined
+                  return (
+                    <div
+                      key={prov}
+                      className={"qc-card" + (readyItem ? " ready" : pendingItem ? " warn" : "")}
+                    >
+                      <div className="qc-head">
+                        <ServiceMark provider={prov} />
+                        <div className="qc-meta">
+                          <strong>{providers[prov].name}</strong>
+                          <small>
+                            {readyItem
+                              ? minRem !== undefined
+                                ? `연동됨 · ${minRem}% 남음`
+                                : "연동됨 · 사용 가능"
+                              : pendingItem
+                                ? "로그인 완료 · 활성화 대기"
+                                : cliReady
+                                  ? prov === "codex"
+                                    ? "CLI 내장됨 · 로그인 필요"
+                                    : "CLI 설치됨 · 로그인 필요"
+                                  : "공식 CLI 미설치"}
+                          </small>
+                        </div>
+                      </div>
+                      <div className="qc-actions">
+                        {!cliReady && prov !== "codex" ? (
+                          <button
+                            className="primary"
+                            disabled={disabled}
+                            onClick={() => installCli(prov)}
+                          >
+                            <Download size={14} />
+                            {isInstalling ? "설치 중…" : "1클릭 설치"}
+                          </button>
+                        ) : pendingItem ? (
+                          <button
+                            className="primary"
+                            disabled={disabled}
+                            onClick={() => inspect("confirm", pendingItem.accountId)}
+                          >
+                            <Check size={14} />
+                            활성화
+                          </button>
+                        ) : readyItem ? (
+                          <button
+                            className="secondary"
+                            disabled={disabled}
+                            onClick={() => quickConnect(prov)}
+                          >
+                            <Plus size={14} />
+                            {isConnecting ? "연결 중…" : "계정 추가 연결"}
+                          </button>
+                        ) : (
+                          <button
+                            className="primary"
+                            disabled={disabled}
+                            onClick={() => quickConnect(prov)}
+                          >
+                            <Sparkles size={14} />
+                            {isConnecting ? "브라우저 로그인 중…" : "원클릭 로그인"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
               <div className="account-actions">
                 <button className="secondary" disabled={disabled || poolBusy} onClick={detectClis}>
                   <Sparkles />
-                  PC CLI 로그인 자동 감지
+                  PC CLI 자동 감지·동기화
                 </button>
+                {pool.some((item) => item.signedIn && !item.reason && !item.confirmed) && (
+                  <button className="primary" disabled={disabled || poolBusy} onClick={confirmAll}>
+                    <Check />
+                    대기 계정 모두 활성화
+                  </button>
+                )}
                 <button
                   className="secondary"
                   disabled={waiting || poolBusy}
@@ -399,15 +556,15 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                 </button>
                 <button className="secondary" disabled={waiting} onClick={() => choose("")}>
                   <Plus />
-                  계정 추가
+                  직접 계정 추가
                 </button>
               </div>
               <div className="failover-list">
-                <h4>전환 우선순위</h4>
+                <h4>전환 우선순위 (드래그 또는 ↑/↓로 순서 변경)</h4>
                 {!linkedItems.length ? (
                   <p className="empty-pool">
-                    아직 연동된 계정이 없습니다. 위 버튼으로 로컬 CLI를 자동 감지하거나, 계정을 추가해
-                    로그인하면 자동으로 여기에 연동됩니다.
+                    아직 연동된 계정이 없습니다. 위 4대 AI 카드에서 원클릭 설치·로그인을 누르면 자동으로
+                    여기에 연동됩니다.
                   </p>
                 ) : (
                   linkedItems.map((item, idx) => {
@@ -429,8 +586,25 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                           ? "warn"
                           : "off"
                     return (
-                      <div key={item.accountId} className="pool-card">
+                      <div
+                        key={item.accountId}
+                        className={"pool-card" + (dragIndex === idx ? " dragging" : "")}
+                        draggable={!waiting && linkedItems.length > 1}
+                        onDragStart={() => setDragIndex(idx)}
+                        onDragOver={(e) => {
+                          if (dragIndex !== null && dragIndex !== idx) e.preventDefault()
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault()
+                          if (dragIndex !== null) dropOrder(dragIndex, idx)
+                          setDragIndex(null)
+                        }}
+                        onDragEnd={() => setDragIndex(null)}
+                      >
                         <div className="pool-card-head">
+                          {linkedItems.length > 1 && (
+                            <GripVertical size={15} className="drag-handle" aria-hidden="true" />
+                          )}
                           <small className="pool-rank">{idx + 1}순위</small>
                           <ServiceMark provider={item.provider} />
                           <div className="pool-meta">
@@ -721,10 +895,30 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   {(caps.remoteControl.claude.url || caps.remoteControl.gemini.url) && (
                     <div className="cap-links">
                       {caps.remoteControl.claude.url && (
-                        <code>Claude Connect: {caps.remoteControl.claude.url}</code>
+                        <div className="cap-link-row">
+                          <code>Claude Connect: {caps.remoteControl.claude.url}</code>
+                          <IconButton
+                            icon={Copy}
+                            title="연결 주소 복사"
+                            click={() => {
+                              void navigator.clipboard?.writeText(caps.remoteControl.claude.url!)
+                              setStatus("Claude Connect 주소를 클립보드에 복사했습니다.")
+                            }}
+                          />
+                        </div>
                       )}
                       {caps.remoteControl.gemini.url && (
-                        <code>Antigravity Connect: {caps.remoteControl.gemini.url}</code>
+                        <div className="cap-link-row">
+                          <code>Antigravity Connect: {caps.remoteControl.gemini.url}</code>
+                          <IconButton
+                            icon={Copy}
+                            title="연결 주소 복사"
+                            click={() => {
+                              void navigator.clipboard?.writeText(caps.remoteControl.gemini.url!)
+                              setStatus("Antigravity Connect 주소를 클립보드에 복사했습니다.")
+                            }}
+                          />
+                        </div>
                       )}
                     </div>
                   )}

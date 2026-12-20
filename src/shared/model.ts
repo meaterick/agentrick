@@ -143,8 +143,13 @@ export interface Operations {
   overview: () => Overview
   new_session: () => Session
   select_session: (id: string) => Session
+  rename_session: (id: string, name: string) => Session
+  delete_session: (id: string) => boolean
   session: (id: string, after?: number) => Conversation
   configure_session: (id: string, resource: string, files: string[], profiles: Preferences) => Session
+  list_folder_files: (resourceId: string) => string[]
+  set_folder_write: (resourceId: string, write: boolean) => Resource
+  delete_folder: (resourceId: string) => boolean
   send: (session: string, prompt: string) => string
   workflow: (id: string) => Workflow
   save_workflow: (
@@ -160,6 +165,7 @@ export type Update = { version: string; available?: string; installed: boolean }
 export interface DesktopOperations extends Operations, CloudOperations {
   choose_folder: () => Resource | null
   show_folder: (id: string) => void
+  open_data_folder: () => void
   import_graph: () => Graph | null
   export_graph: (graph: Graph) => boolean
   version: () => string
