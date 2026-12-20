@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { setTimeout as sleep } from "node:timers/promises"
 import { Stop } from "../src/core/agents.ts"
+import { directory } from "../src/core/files.ts"
 import { Runtime } from "../src/core/runtime.ts"
 import { discoverWorkspaceCapabilities } from "../src/desktop/capabilities.ts"
 import { CloudProfiles } from "../src/desktop/cloud.ts"
@@ -936,8 +937,9 @@ test("1:1 zero-overhead parity passes exact prompts on normal turns, enforces re
 
 test("native Claude tools, Antigravity (agy) CLI, and Command Code local CLI adapters work end-to-end", async (t: TestContext) => {
   const folder = mkdtempSync(path.join(tmpdir(), "agentrick native-clis "))
-  const workspace = path.join(folder, "repo")
-  mkdirSync(workspace, { recursive: true })
+  const rawWorkspace = path.join(folder, "repo")
+  mkdirSync(rawWorkspace, { recursive: true })
+  const workspace = directory(rawWorkspace)
   const app = new Runtime(folder)
   t.after(async () => {
     await app.close()
@@ -1205,9 +1207,10 @@ test("native Claude tools, Antigravity (agy) CLI, and Command Code local CLI ada
 
 test("Codex workspace-write + web_search + item events, git handoff state, and secret-free MCP discovery", async (t: TestContext) => {
   const folder = mkdtempSync(path.join(tmpdir(), "agentrick caps "))
-  const workspace = path.join(folder, "project")
+  const rawWorkspace = path.join(folder, "project")
   const fakeHome = path.join(folder, "home")
-  mkdirSync(workspace, { recursive: true })
+  mkdirSync(rawWorkspace, { recursive: true })
+  const workspace = directory(rawWorkspace)
   mkdirSync(path.join(fakeHome, ".codex"), { recursive: true })
   const app = new Runtime(folder)
   const { host } = makeHost()
