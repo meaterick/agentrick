@@ -723,6 +723,15 @@ dialog.wide {
   background: #e7effa;
   color: #1f4f8c;
 }
+.cap-tag.ready {
+  background: #e3f4ea;
+  color: #1d6f46;
+}
+.cli-install-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  gap: 5px;
+}
 .cap-muted {
   font-size: 12px;
   color: var(--muted);

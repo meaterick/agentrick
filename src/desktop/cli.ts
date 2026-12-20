@@ -7,7 +7,15 @@ import { createInterface } from "node:readline"
 import { Stop } from "../core/agents.ts"
 import { directory } from "../core/files.ts"
 import type { Store } from "../core/store.ts"
-import type { AgentMode, ReasoningEffort, Subscription, TokenUsage, WebAccount } from "../shared/cloud.ts"
+import type {
+  AgentMode,
+  CliInstallResult,
+  InstallableProvider,
+  ReasoningEffort,
+  Subscription,
+  TokenUsage,
+  WebAccount,
+} from "../shared/cloud.ts"
 import { check, redact } from "../shared/safety.ts"
 import { classifyProviderError, DEFAULT_QUOTA_COOLDOWN_SEC, parseResetTime } from "./failover.ts"
 
@@ -133,14 +141,24 @@ export function findCliBinary(name: "claude" | "agy" | "gemini" | "command"): st
 
   const extraDirs = win
     ? [
+        process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "agy", "bin"),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", name),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "claude-code"),
+        process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "AnthropicClaude"),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "antigravity"),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "antigravity", "bin"),
+        process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links"),
         process.env.APPDATA && path.join(process.env.APPDATA, "npm"),
         path.join(home, ".local", "bin"),
+        path.join(home, ".claude", "local"),
       ].filter((v): v is string => !!v)
-    : [path.join(home, ".local", "bin"), "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"]
+    : [
+        path.join(home, ".local", "bin"),
+        path.join(home, ".npm-global", "bin"),
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/usr/bin",
+      ]
 
   for (const dir of [...pathDirs, ...extraDirs]) {
     for (const binName of names) {
@@ -154,15 +172,35 @@ export function findCliBinary(name: "claude" | "agy" | "gemini" | "command"): st
   return undefined
 }
 
+function findNodeBinary(): string | undefined {
+  if (!process.versions.electron) return process.execPath
+  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)
+  const extraDirs =
+    process.platform === "win32"
+      ? [
+          process.env.ProgramFiles && path.join(process.env.ProgramFiles, "nodejs"),
+          process.env["ProgramFiles(x86)"] && path.join(process.env["ProgramFiles(x86)"], "nodejs"),
+          process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "nodejs"),
+        ].filter((v): v is string => !!v)
+      : ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"]
+  const exe = process.platform === "win32" ? "node.exe" : "node"
+  for (const dir of [...pathDirs, ...extraDirs]) {
+    const candidate = path.join(dir, exe)
+    if (isFile(candidate)) return candidate
+  }
+  return undefined
+}
+
 // Resolve npm .cmd shims on Windows into direct node invocations so shell: false always works safely.
 export function resolveSpawnTarget(binary: string, args: string[]): { command: string; args: string[] } {
   if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(binary)) {
     try {
       const text = readFileSync(binary, "utf8")
-      const jsMatch = text.match(/%dp0%\\([^"\r\n]+\.(?:m?js|cjs))/i)
+      const jsMatch = text.match(/(?:%dp0%|%~dp0)\\([^"\r\n]+\.(?:m?js|cjs))/i)
       if (jsMatch) {
         const script = path.resolve(path.dirname(binary), jsMatch[1])
-        if (isFile(script)) return { command: process.execPath, args: [script, ...args] }
+        const nodeBin = findNodeBinary()
+        if (isFile(script) && nodeBin) return { command: nodeBin, args: [script, ...args] }
       }
     } catch {
       // Fall through to binary path.
@@ -1706,3 +1744,188 @@ export class CommandCodeCliAdapter implements ProviderAdapter {
     }
   }
 }
+
+export interface CliInstallSpec {
+  provider: InstallableProvider
+  label: string
+  officialUrl: string
+  displayCommand: string
+  executable: string
+  args: string[]
+  requiresNode?: boolean
+}
+
+// Hardcoded official vendor installer invocations only — never interpolate user input.
+export function cliInstallSpec(
+  provider: InstallableProvider,
+  platform: NodeJS.Platform = process.platform,
+): CliInstallSpec {
+  const win = platform === "win32"
+  if (provider === "claude") {
+    return {
+      provider,
+      label: "Claude Code CLI (claude)",
+      officialUrl: win ? "https://claude.ai/install.ps1" : "https://claude.ai/install.sh",
+      displayCommand: win
+        ? "irm https://claude.ai/install.ps1 | iex"
+        : "curl -fsSL https://claude.ai/install.sh | bash",
+      executable: win ? "powershell.exe" : "bash",
+      args: win
+        ? [
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm https://claude.ai/install.ps1 | iex",
+          ]
+        : ["-lc", "curl -fsSL https://claude.ai/install.sh | bash"],
+    }
+  }
+  if (provider === "gemini") {
+    return {
+      provider,
+      label: "Antigravity CLI (agy)",
+      officialUrl: win
+        ? "https://antigravity.google/cli/install.ps1"
+        : "https://antigravity.google/cli/install.sh",
+      displayCommand: win
+        ? "irm https://antigravity.google/cli/install.ps1 | iex"
+        : "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+      executable: win ? "powershell.exe" : "bash",
+      args: win
+        ? [
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm https://antigravity.google/cli/install.ps1 | iex",
+          ]
+        : ["-lc", "curl -fsSL https://antigravity.google/cli/install.sh | bash"],
+    }
+  }
+  return {
+    provider: "command",
+    label: "Command Code CLI (cmdc / cmd)",
+    officialUrl: "https://commandcode.ai/docs/windows",
+    displayCommand: "npm install -g command-code@latest",
+    executable: win ? "powershell.exe" : "bash",
+    args: win
+      ? [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          "$ErrorActionPreference='Stop'; if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { Write-Error 'NODE_MISSING'; exit 2 }; & npm install -g command-code@latest; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+        ]
+      : [
+          "-lc",
+          "command -v npm >/dev/null 2>&1 || { echo NODE_MISSING >&2; exit 2; }; npm install -g command-code@latest",
+        ],
+    requiresNode: true,
+  }
+}
+
+function installerEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of SAFE_ENV_KEYS) {
+    if (process.env[key]) env[key] = process.env[key]
+  }
+  return env
+}
+
+export async function installOfficialCli(
+  provider: InstallableProvider,
+  opts?: {
+    exec?: CliExec
+    findBinary?: (name: "claude" | "agy" | "gemini" | "command") => string | undefined
+    platform?: NodeJS.Platform
+    signal?: AbortSignal
+  },
+): Promise<CliInstallResult> {
+  check(
+    provider === "claude" || provider === "gemini" || provider === "command",
+    "설치를 지원하지 않는 CLI입니다.",
+  )
+  const platform = opts?.platform ?? process.platform
+  const spec = cliInstallSpec(provider, platform)
+  const exec = opts?.exec ?? defaultCliExec
+  const findBinary = opts?.findBinary ?? findCliBinary
+  const controller = new AbortController()
+  const onAbort = () => controller.abort(opts?.signal?.reason)
+  opts?.signal?.addEventListener("abort", onAbort, { once: true })
+
+  try {
+    const res = await exec(spec.executable, spec.args, {
+      cwd: os.homedir(),
+      env: installerEnv(),
+      signal: controller.signal,
+      timeout: 240_000,
+    })
+    if (res.code !== 0) {
+      const combined = `${res.stderr}\n${res.stdout}`
+      if (provider === "command" && /NODE_MISSING/i.test(combined)) {
+        throw new Error(
+          "Command Code CLI 설치에는 Node.js(npm)가 필요합니다. https://nodejs.org 에서 Node.js를 설치한 뒤 다시 시도하세요.",
+        )
+      }
+      const lastLine = combined
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .at(-1)
+      const detail = lastLine ? redact(lastLine).slice(0, 220) : `종료 코드 ${res.code ?? 1}`
+      throw new Error(
+        `${spec.label} 설치에 실패했습니다. (${detail}) 터미널에서 직접 실행하려면: ${spec.displayCommand}`,
+      )
+    }
+
+    const binary =
+      provider === "claude"
+        ? findBinary("claude")
+        : provider === "gemini"
+          ? (findBinary("agy") ?? findBinary("gemini"))
+          : findBinary("command")
+    const flavor =
+      provider === "claude"
+        ? binary
+          ? "claude"
+          : undefined
+        : provider === "gemini"
+          ? findBinary("agy")
+            ? "agy"
+            : binary
+              ? "gemini"
+              : undefined
+          : binary
+            ? platform === "win32"
+              ? "cmdc"
+              : "cmd"
+            : undefined
+
+    // Make the newly installed CLI immediately discoverable in this running Electron process.
+    if (binary && !opts?.findBinary) {
+      const binDir = path.dirname(binary)
+      const parts = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)
+      const exists = parts.some((p) =>
+        platform === "win32" ? p.toLowerCase() === binDir.toLowerCase() : p === binDir,
+      )
+      if (!exists) {
+        process.env.PATH = [binDir, ...parts].join(path.delimiter)
+      }
+    }
+
+    return {
+      provider,
+      installed: !!binary,
+      binary,
+      flavor,
+      command: spec.displayCommand,
+      message: binary
+        ? `${spec.label} 설치가 완료되었습니다. 이제 바로 로그인 버튼으로 계정을 연결하세요.`
+        : `${spec.label} 설치를 실행했습니다. 바로 인식되지 않으면 Agentrick을 한 번 재시작한 뒤 CLI 연결 확인을 눌러 주세요.`,
+    }
+  } finally {
+    opts?.signal?.removeEventListener("abort", onAbort)
+  }
+}
+

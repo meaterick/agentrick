@@ -21,11 +21,15 @@ import { taskLink } from "../src/shared/cloud.ts"
 function setup(t: TestContext) {
   const folder = mkdtempSync(path.join(tmpdir(), "agentrick profiles "))
   const opened: string[][] = []
+  const external: string[] = []
   let clipboard = ""
   const host = {
-    browsers: { edge: "edge" },
+    browsers: { default: "default", edge: "edge" },
     open: async (_exe: string, args: string[]) => {
       opened.push(args)
+    },
+    openExternal: async (url: string) => {
+      external.push(url)
     },
     copy: (value: string) => {
       clipboard = value
@@ -49,20 +53,31 @@ function setup(t: TestContext) {
     session,
     folder,
     opened,
+    external,
     clipboard: () => clipboard,
     restart,
   }
 }
 
-test("browser identities persist independently and the app never sends the draft or an approved file to a browser", async (t) => {
-  const { app, session, profiles, opened, clipboard, restart } = setup(t)
-  const a = profiles.add("claude", "회사", "edge")
-  const b = profiles.add("claude", "개인", "edge")
+test("accounts open in the user's existing browser by default, support optional isolated profiles, and never leak drafts", async (t) => {
+  const { app, session, profiles, opened, external, clipboard, restart } = setup(t)
+  const def = profiles.add("claude", "기본창", "default")
+  const existing = profiles.add("claude", "기존엣지", "edge")
+  await profiles.page(def.id, "login")
+  assert.deepEqual(external, ["https://claude.ai/code"])
+  await profiles.page(existing.id, "login")
+  // No --user-data-dir or --new-window when isolatedBrowser is not requested.
+  assert.deepEqual(opened[0], ["https://claude.ai/code"])
+
+  const a = profiles.add("claude", "회사", "edge", true)
+  const b = profiles.add("claude", "개인", "edge", true)
   assert.throws(() => profiles.add("claude", "회사", "edge"))
   assert.throws(() => profiles.add("xyz", "other", "edge"))
   await profiles.page(a.id, "login")
   await profiles.page(b.id, "login")
-  assert.notEqual(opened[0][0], opened[1][0])
+  assert.match(opened[1][0], /^--user-data-dir=/)
+  assert.match(opened[2][0], /^--user-data-dir=/)
+  assert.notEqual(opened[1][0], opened[2][0])
   assert.throws(() => dispatch(app, "account_page", [b.id, "login"]))
   assert.throws(() => dispatch(app, "cloud_prepare", [session, b.id, "hello"]))
   profiles.select(session, a.id)
@@ -70,7 +85,7 @@ test("browser identities persist independently and the app never sends the draft
   profiles.link(session, a.id, "https://claude.ai/code/session_1234567890?from=cli&m=0")
   await profiles.prepare(session, a.id, "다음 요청")
   assert.equal(clipboard(), "다음 요청")
-  assert.equal(opened[2].at(-1), "https://claude.ai/code/session_1234567890")
+  assert.equal(opened[3].at(-1), "https://claude.ai/code/session_1234567890")
   assert.ok(!JSON.stringify(opened).includes("다음 요청"))
   assert.ok(!JSON.stringify(opened).includes("sample.txt"))
   assert.equal(app.session(session).events[0].kind, "cloud_draft")
@@ -83,10 +98,10 @@ test("browser identities persist independently and the app never sends the draft
   assert.equal(restored.app.session(session).session.cloudAccount, b.id)
   restored.profiles.select(session, a.id)
   await restored.profiles.openTask(session, a.id)
-  assert.deepEqual(opened.at(-1), opened[2])
+  assert.deepEqual(opened.at(-1), opened[3])
   await restored.profiles.remove(a.id)
   assert.equal(restored.app.session(session).session.cloudAccount, undefined)
-  assert.equal(restored.app.overview().accounts.length, 1)
+  assert.equal(restored.app.overview().accounts.length, 3)
 })
 
 test("a new session keeps its account but never reuses the old task or transcript", (t) => {

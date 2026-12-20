@@ -15,6 +15,8 @@ import {
   CommandCodeCliAdapter,
   GeminiCliAdapter,
   SessionExpiredError,
+  cliInstallSpec,
+  installOfficialCli,
   isWindowsSystemCmd,
   parseAgyStreamLine,
   parseAgyUsageJson,
@@ -1358,4 +1360,134 @@ test("Codex workspace-write + web_search + item events, git handoff state, and s
   const dirtyState = await readGitWorkspaceState(workspace)
   assert.ok(dirtyState.includes("CLAUDE.md"))
 })
+
+test("one-click official CLI installer uses hardcoded vendor scripts, enforces confirmation, and refreshes account status", async (t) => {
+  const winClaude = cliInstallSpec("claude", "win32")
+  assert.equal(winClaude.executable, "powershell.exe")
+  assert.equal(winClaude.displayCommand, "irm https://claude.ai/install.ps1 | iex")
+  assert.ok(winClaude.args.join(" ").includes("https://claude.ai/install.ps1"))
+
+  const winAgy = cliInstallSpec("gemini", "win32")
+  assert.equal(winAgy.executable, "powershell.exe")
+  assert.equal(winAgy.displayCommand, "irm https://antigravity.google/cli/install.ps1 | iex")
+  assert.ok(winAgy.args.join(" ").includes("https://antigravity.google/cli/install.ps1"))
+
+  const winCmd = cliInstallSpec("command", "win32")
+  assert.equal(winCmd.displayCommand, "npm install -g command-code@latest")
+  assert.equal(winCmd.requiresNode, true)
+
+  const linuxAgy = cliInstallSpec("gemini", "linux")
+  assert.equal(linuxAgy.executable, "bash")
+  assert.equal(linuxAgy.displayCommand, "curl -fsSL https://antigravity.google/cli/install.sh | bash")
+
+  // 1. Successful Antigravity install detects newly installed agy binary
+  let installedAgy = false
+  const okRes = await installOfficialCli("gemini", {
+    platform: "win32",
+    exec: async (bin, args) => {
+      assert.equal(bin, "powershell.exe")
+      assert.ok(args.join(" ").includes("antigravity.google/cli/install.ps1"))
+      installedAgy = true
+      return { code: 0, stdout: "Installed agy", stderr: "" }
+    },
+    findBinary: (name) => (installedAgy && name === "agy" ? "C:\\Users\\me\\AppData\\Local\\agy\\bin\\agy.exe" : undefined),
+  })
+  assert.equal(okRes.installed, true)
+  assert.equal(okRes.flavor, "agy")
+  assert.match(okRes.message, /완료/)
+
+  // 2. Missing Node.js for Command Code gives friendly Korean guidance
+  await assert.rejects(
+    installOfficialCli("command", {
+      platform: "win32",
+      exec: async () => ({ code: 2, stdout: "", stderr: "NODE_MISSING" }),
+      findBinary: () => undefined,
+    }),
+    /Node\.js\(npm\)가 필요합니다/,
+  )
+
+  // 3. Installer errors redact sensitive patterns
+  await assert.rejects(
+    installOfficialCli("claude", {
+      platform: "linux",
+      exec: async () => ({ code: 1, stdout: "", stderr: "failed bearer secret_token_1234567890" }),
+      findBinary: () => undefined,
+    }),
+    (err: Error) => {
+      assert.ok(!err.message.includes("secret_token_1234567890"))
+      return true
+    },
+  )
+
+  // 4. ProviderRouter.installCli respects confirmation cancellation and refreshes status after approval
+  const folder = mkdtempSync(path.join(tmpdir(), "agentrick install "))
+  const app = new Runtime(folder)
+  t.after(async () => {
+    await app.close()
+    rmSync(folder, { force: true, recursive: true, maxRetries: 5 })
+  })
+  const profiles = new CloudProfiles(app, {
+    browsers: { default: "default" },
+    open: async () => {},
+    openExternal: async () => {},
+    copy: () => {},
+    confirmDelete: async () => true,
+  })
+  const claudeAcc = profiles.add("claude", "Claude 1", "default")
+  const subs = new Subscriptions(app.store, folder, async () => ({}) as Rpc, async () => {})
+  let confirmed = false
+  let installCalls = 0
+  let inspectCalls = 0
+  const router = new ProviderRouter(app, subs, {
+    claude: {
+      inspect: async () => {
+        inspectCalls++
+        return {
+          identity: "",
+          status: {
+            signedIn: false,
+            cliInstalled: installCalls > 0,
+            cliSource: "system",
+            reason: installCalls > 0 ? "Claude CLI 로그인이 필요합니다." : "미설치",
+            confirmed: false,
+          },
+        }
+      },
+      login: async () => {
+        throw new Error("unused")
+      },
+      logout: async () => ({ signedIn: false, confirmed: false, reason: "" }),
+      turn: async () => {
+        throw new Error("unused")
+      },
+    },
+    confirmInstall: async () => confirmed,
+    installCli: async (provider) => {
+      installCalls++
+      return {
+        provider,
+        installed: true,
+        binary: "/usr/local/bin/claude",
+        flavor: "claude",
+        command: "curl -fsSL https://claude.ai/install.sh | bash",
+        message: "설치 완료",
+      }
+    },
+  })
+
+  const canceled = await router.installCli("claude")
+  assert.equal(canceled.canceled, true)
+  assert.equal(canceled.installed, false)
+  assert.equal(installCalls, 0)
+
+  confirmed = true
+  const installed = await router.installCli("claude")
+  assert.equal(installed.installed, true)
+  assert.equal(installCalls, 1)
+  assert.equal(inspectCalls, 1)
+  assert.equal(app.store.find("quotas", claudeAcc.id)?.status.cliInstalled, true)
+
+  await assert.rejects(router.installCli("codex" as "claude"), /지원하지 않는/)
+})
+
 

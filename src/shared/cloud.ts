@@ -48,19 +48,35 @@ export const providers = {
 } as const
 
 export type Provider = keyof typeof providers
-export const browserNames = { edge: "Microsoft Edge", chrome: "Google Chrome", chromium: "Chromium" } as const
+export const browserNames = {
+  default: "현재 사용 중인 기본 브라우저",
+  chrome: "Google Chrome",
+  edge: "Microsoft Edge",
+  chromium: "Chromium",
+} as const
 export type Browser = keyof typeof browserNames
 export interface WebAccount {
   id: string
   provider: Provider
   name: string
   browser: Browser
+  isolatedBrowser?: boolean
   hostCli?: boolean
 }
 export type AccountPage = "login" | "usage" | "docs"
 export type AgentMode = "auto" | "accept-edits" | "plan" | "full-auto" | "chat"
 export type ReasoningEffort = "" | "low" | "medium" | "high" | "max"
 export type RemoteProvider = "claude" | "gemini"
+export type InstallableProvider = "claude" | "gemini" | "command"
+export interface CliInstallResult {
+  provider: InstallableProvider
+  installed: boolean
+  canceled?: boolean
+  binary?: string
+  flavor?: string
+  command: string
+  message: string
+}
 export interface TokenUsage {
   input?: number
   cacheRead?: number
@@ -128,7 +144,12 @@ export interface CloudOperations {
   ) => void
   codex_status: (session: string, account: string) => string
   browsers: () => Browser[]
-  new_account: (provider: Provider, name: string, browser: Browser) => WebAccount
+  new_account: (
+    provider: Provider,
+    name: string,
+    browser: Browser,
+    isolatedBrowser?: boolean,
+  ) => WebAccount
   delete_account: (id: string) => boolean
   account_page: (id: string, page: AccountPage) => void
   cloud_select: (session: string, account: string | null, direct?: boolean) => void
@@ -149,6 +170,7 @@ export interface CloudOperations {
     session: string,
   ) => RemoteControlState
   open_cli_terminal: (session: string, accountId?: string) => string
+  install_cli: (provider: InstallableProvider) => CliInstallResult
 }
 
 export function isProvider(id: unknown): id is Provider {

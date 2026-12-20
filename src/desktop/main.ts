@@ -9,7 +9,14 @@ import { Runtime, dispatch } from "../core/runtime.ts"
 import { connectCodex, Subscriptions, runCodexCloud } from "./codex.ts"
 import { CloudProfiles, installedBrowsers, openBrowser } from "./cloud.ts"
 import { ProviderRouter } from "./router.ts"
-import type { AccountAction, AccountPage, Browser, FailoverConfig, RemoteProvider } from "../shared/cloud.ts"
+import type {
+  AccountAction,
+  AccountPage,
+  Browser,
+  FailoverConfig,
+  InstallableProvider,
+  RemoteProvider,
+} from "../shared/cloud.ts"
 import { directory } from "../core/files.ts"
 import { parseGraph, validate } from "../shared/graph.ts"
 import { check, errorText } from "../shared/safety.ts"
@@ -132,10 +139,12 @@ async function request(local: Runtime, method: string, args: unknown[]) {
         String(args[0]),
         typeof args[1] === "string" ? args[1] : undefined,
       )
+    case "install_cli":
+      return router.installCli(args[0] as InstallableProvider)
     case "browsers":
       return cloud.browsers()
     case "new_account":
-      return cloud.add(args[0], args[1], args[2] as Browser)
+      return cloud.add(args[0], args[1], args[2] as Browser, args[3] === true)
     case "account_page":
       return cloud.page(String(args[0]), args[1] as AccountPage)
     case "delete_account":
@@ -208,13 +217,33 @@ async function openWindow() {
   )
   router = new ProviderRouter(runtime, subscriptions, {
     codexBinary: executable,
-    defaultBrowser: () => cloud.browsers()[0] ?? "edge",
+    defaultBrowser: () => "default",
+    confirmInstall: async (spec) => {
+      const answer = await dialog.showMessageBox(window, {
+        type: "question",
+        title: "공식 CLI 설치",
+        message: `${spec.label}을(를) 이 PC에 설치할까요?`,
+        detail:
+          `공급자의 공식 설치 명령을 실행합니다.\n\n실행 명령:\n${spec.displayCommand}\n\n` +
+          (spec.requiresNode
+            ? "Node.js(npm)가 필요하며, 설치가 완료되면 바로 로그인 및 자동 전환에 사용할 수 있습니다."
+            : "관리자 권한 없이 사용자 폴더에 설치되며, 완료 후 바로 로그인 및 자동 전환에 사용할 수 있습니다."),
+        buttons: ["취소", "공식 CLI 설치"],
+        defaultId: 1,
+        cancelId: 0,
+      })
+      return answer.response === 1
+    },
   })
   runtime.engine.direct = router.direct
   runtime.engine.syncAutoResume()
   cloud = new CloudProfiles(runtime, {
     browsers: installedBrowsers(),
     open: openBrowser,
+    openExternal: async (url) => {
+      check(new URL(url).protocol === "https:", "안전한 HTTPS 주소만 열 수 있습니다.")
+      await shell.openExternal(url)
+    },
     disconnect: async (id) => {
       await router.accountAction(id, "logout")
     },
@@ -225,7 +254,7 @@ async function openWindow() {
         title: "계정 삭제",
         message: name + " 계정을 이 PC의 Agentrick에서 삭제할까요?",
         detail:
-          "이 계정으로 연 브라우저 창을 모두 닫으세요. 전용 브라우저의 로그인 정보, 방문 기록, 저장된 설정, 전용 CLI 데이터와 모든 세션의 작업 링크를 삭제합니다. Agentrick 대화 기록과 서비스의 계정 및 클라우드 작업은 유지됩니다.",
+          "분리 브라우저 프로필(사용 시)과 전용 CLI 데이터, 모든 세션의 작업 링크를 삭제합니다. 평소 사용 중인 기본 브라우저의 로그인·방문 기록과 Agentrick 대화 기록, 서비스의 계정 및 클라우드 작업은 유지됩니다.",
         buttons: ["취소", "이 PC에서 삭제"],
         defaultId: 0,
         cancelId: 0,

@@ -7,6 +7,7 @@ import {
   BookOpen,
   Check,
   Cloud,
+  Download,
   ExternalLink,
   Globe,
   Link2,
@@ -30,6 +31,7 @@ import {
   type AgentMode,
   type Browser,
   type FailoverConfig,
+  type InstallableProvider,
   type Provider,
   type ReasoningEffort,
   type RemoteProvider,
@@ -79,12 +81,14 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
   const [service, setService] = useState<Provider>("claude")
   const [alias, setAlias] = useState("")
   const [browser, setBrowser] = useState<Browser>()
+  const [isolatedBrowser, setIsolatedBrowser] = useState(false)
   const [choices, setChoices] = useState<Browser[]>()
   const [error, setError] = useState("")
   const [waiting, setWaiting] = useState(false)
   const [status, setStatus] = useState("")
   const [usage, setUsage] = useState<Subscription>()
   const [authorizing, setAuthorizing] = useState(false)
+  const [installingCli, setInstallingCli] = useState<InstallableProvider | null>(null)
   const [pool, setPool] = useState<AccountStatus[]>([])
   const [poolBusy, setPoolBusy] = useState(false)
   const [config, setConfig] = useState<FailoverConfig>(failover)
@@ -148,6 +152,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
     setError("")
     setStatus("")
     setAlias("")
+    setIsolatedBrowser(false)
   }
 
   const select = (id: string | null, direct = false) =>
@@ -170,7 +175,9 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
       setStatus(
         which === "login" && providers[account.provider].cloud
           ? "브라우저에서 로그인한 계정을 확인한 뒤 아래 버튼으로 이 세션에 연결하세요."
-          : "전용 브라우저 창에서 확인하세요.",
+          : account.isolatedBrowser
+            ? "분리된 전용 브라우저 창에서 확인하세요."
+            : "현재 사용 중인 브라우저 새 탭에서 확인하세요.",
       )
     })
 
@@ -227,6 +234,27 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
       setStatus(`네이티브 CLI 터미널을 열었습니다: ${launched}`)
     })
 
+  const installCli = (target: InstallableProvider) =>
+    doWork(async () => {
+      setInstallingCli(target)
+      try {
+        const result = await call("install_cli", target)
+        if (result.canceled) {
+          setStatus(result.message)
+          return
+        }
+        await refresh()
+        await loadPool(false)
+        if (current && current.provider === target) {
+          const next = await call("cli_account", current.id, "status")
+          setUsage(next)
+        }
+        setStatus(result.message)
+      } finally {
+        setInstallingCli(null)
+      }
+    })
+
   const saveConfig = (next: FailoverConfig) =>
     doWork(async () => {
       const saved = await call("failover_save", next)
@@ -266,7 +294,13 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
   const add = () =>
     doWork(async () => {
       if (!browser) return
-      const account = await call("new_account", service, alias.trim() || suggestion, browser)
+      const account = await call(
+        "new_account",
+        service,
+        alias.trim() || suggestion,
+        browser,
+        isolatedBrowser,
+      )
       await refresh()
       choose(account.id)
       setStatus("프로필을 만들었습니다. 사용할 서비스에 로그인하세요.")
@@ -582,6 +616,55 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
               </div>
               {caps && (
                 <div className="capabilities-panel">
+                  <h4>공식 CLI 설치 상태 · 원클릭 설치</h4>
+                  <div className="cap-tags">
+                    <span className="cap-tag ready">Codex CLI · 내장됨</span>
+                    {caps.clis.claude.installed ? (
+                      <span className="cap-tag ready">Claude CLI · 설치됨</span>
+                    ) : (
+                      <button
+                        className="secondary cli-install-btn"
+                        disabled={waiting}
+                        onClick={() => installCli("claude")}
+                      >
+                        <Download />
+                        {installingCli === "claude" ? "Claude CLI 설치 중…" : "Claude CLI 공식 설치"}
+                      </button>
+                    )}
+                    {caps.clis.gemini.flavor === "agy" ? (
+                      <span className="cap-tag ready">Antigravity(agy) · 설치됨</span>
+                    ) : (
+                      <button
+                        className="secondary cli-install-btn"
+                        disabled={waiting}
+                        onClick={() => installCli("gemini")}
+                      >
+                        <Download />
+                        {installingCli === "gemini"
+                          ? "Antigravity CLI 설치 중…"
+                          : "Antigravity CLI(agy) 공식 설치"}
+                      </button>
+                    )}
+                    {caps.clis.command.installed ? (
+                      <span className="cap-tag ready">Command Code CLI · 설치됨</span>
+                    ) : (
+                      <button
+                        className="secondary cli-install-btn"
+                        disabled={waiting}
+                        onClick={() => installCli("command")}
+                      >
+                        <Download />
+                        {installingCli === "command"
+                          ? "Command Code CLI 설치 중…"
+                          : "Command Code CLI 공식 설치"}
+                      </button>
+                    )}
+                  </div>
+                  {installingCli && (
+                    <p role="status" className="cap-muted">
+                      공식 CLI를 설치하는 중입니다… (네트워크 속도에 따라 1~2분 걸릴 수 있습니다)
+                    </p>
+                  )}
                   <h4>감지된 워크스페이스 기능 · MCP · 원격 제어 (Connect)</h4>
                   <div className="cap-tags">
                     {caps.instructions.length > 0 ? (
@@ -682,7 +765,11 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   <select
                     value={browser ?? ""}
                     disabled={!choices?.length}
-                    onChange={(e) => setBrowser(e.target.value as Browser)}
+                    onChange={(e) => {
+                      const next = e.target.value as Browser
+                      setBrowser(next)
+                      if (next === "default") setIsolatedBrowser(false)
+                    }}
                   >
                     {choices?.map((item) => (
                       <option key={item} value={item}>
@@ -692,6 +779,17 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   </select>
                 </label>
               </div>
+              {browser && browser !== "default" && (
+                <label className="inline">
+                  <input
+                    type="checkbox"
+                    checked={isolatedBrowser}
+                    disabled={waiting}
+                    onChange={(e) => setIsolatedBrowser(e.target.checked)}
+                  />
+                  이 계정만 분리된 새 브라우저 창으로 열기 (같은 서비스의 여러 계정 분리용)
+                </label>
+              )}
               {choices && !choices.length && (
                 <ErrorLine text="Edge 또는 Chrome을 설치한 뒤 앱을 다시 여세요." />
               )}
@@ -709,6 +807,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   <h3>{current.name}</h3>
                   <p>
                     {info.name} · {browserNames[current.browser]}
+                    {current.isolatedBrowser ? " (분리 창)" : ""}
                     {isLinked ? " · 자동 전환 연동됨" : ""}
                   </p>
                 </div>
@@ -825,10 +924,41 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                       )}
                     </div>
                   )}
-                  {waiting && !authorizing && <p role="status">CLI 상태 확인 중…</p>}
+                  {waiting && !authorizing && (
+                    <p role="status">
+                      {installingCli === provider
+                        ? "공식 CLI를 설치하는 중입니다… (네트워크 속도에 따라 1~2분 걸릴 수 있습니다)"
+                        : "CLI 상태 확인 중…"}
+                    </p>
+                  )}
                   {usage?.reason && <p role="status">{usage.reason}</p>}
                   <div className="account-actions">
-                    {(provider === "claude" || provider === "command" || usage?.cliFlavor === "agy") &&
+                    {(usage?.cliInstalled === false ||
+                      (caps &&
+                        (provider === "gemini"
+                          ? caps.clis.gemini.flavor !== "agy"
+                          : !caps.clis[provider].installed))) && (
+                      <button
+                        className={
+                          provider === "gemini" && caps?.clis.gemini.installed ? "secondary" : "primary"
+                        }
+                        disabled={disabled}
+                        onClick={() => installCli(provider)}
+                      >
+                        <Download />
+                        {installingCli === provider
+                          ? "공식 CLI 설치 중…"
+                          : provider === "claude"
+                            ? "Claude CLI 공식 설치"
+                            : provider === "command"
+                              ? "Command Code CLI 공식 설치"
+                              : "Antigravity CLI(agy) 공식 설치"}
+                      </button>
+                    )}
+                    {(provider === "claude" ||
+                      provider === "command" ||
+                      usage?.cliFlavor === "agy" ||
+                      caps?.clis.gemini.flavor === "agy") &&
                       (authorizing ? (
                         <button
                           className="secondary"

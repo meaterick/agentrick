@@ -11,7 +11,9 @@ import {
   type AccountStatus,
   type AgentMode,
   type Browser,
+  type CliInstallResult,
   type FailoverConfig,
+  type InstallableProvider,
   type Provider,
   type ReasoningEffort,
   type RemoteControlState,
@@ -28,9 +30,12 @@ import {
 } from "./capabilities.ts"
 import {
   ClaudeCliAdapter,
+  cliInstallSpec,
   CommandCodeCliAdapter,
   GeminiCliAdapter,
+  installOfficialCli,
   SessionExpiredError,
+  type CliInstallSpec,
   type ProviderAdapter,
 } from "./cli.ts"
 import type { Subscriptions } from "./codex.ts"
@@ -48,6 +53,7 @@ import {
 } from "./failover.ts"
 
 const DIRECT_PROVIDERS = new Set<Provider>(["codex", "claude", "gemini", "command"])
+const INSTALLABLE_PROVIDERS = new Set<InstallableProvider>(["claude", "gemini", "command"])
 const AGENT_MODES = new Set<AgentMode>(["auto", "accept-edits", "plan", "full-auto", "chat"])
 const EFFORT_LEVELS = new Set<ReasoningEffort>(["", "low", "medium", "high", "max"])
 
@@ -59,6 +65,8 @@ export interface RouterOptions {
   codexBinary?: string
   defaultBrowser?: () => Browser
   retryDelayMs?: number
+  confirmInstall?: (spec: CliInstallSpec) => Promise<boolean>
+  installCli?: (provider: InstallableProvider, signal: AbortSignal) => Promise<CliInstallResult>
 }
 
 export class ProviderRouter {
@@ -66,10 +74,13 @@ export class ProviderRouter {
   private codex: Subscriptions
   private adapters: Partial<Record<Provider, ProviderAdapter>>
   private active = new Map<string, AbortController>()
+  private installing = new Map<InstallableProvider, AbortController>()
   private remoteControl = new RemoteControlManager()
   private codexBinary?: string
   private defaultBrowser: () => Browser
   private retryDelayMs: number
+  private confirmInstall?: (spec: CliInstallSpec) => Promise<boolean>
+  private runInstallCli: (provider: InstallableProvider, signal: AbortSignal) => Promise<CliInstallResult>
 
   constructor(runtime: Runtime, codex: Subscriptions, opts?: RouterOptions) {
     this.runtime = runtime
@@ -83,6 +94,9 @@ export class ProviderRouter {
     }
     this.defaultBrowser = opts?.defaultBrowser ?? (() => "edge")
     this.retryDelayMs = opts?.retryDelayMs ?? 300
+    this.confirmInstall = opts?.confirmInstall
+    this.runInstallCli =
+      opts?.installCli ?? ((provider, signal) => installOfficialCli(provider, { signal }))
   }
 
   private get store() {
@@ -422,6 +436,38 @@ export class ProviderRouter {
     })
   }
 
+  async installCli(provider: InstallableProvider): Promise<CliInstallResult> {
+    check(INSTALLABLE_PROVIDERS.has(provider), "설치를 지원하지 않는 CLI입니다.")
+    check(!this.installing.has(provider), "이미 해당 CLI 설치가 진행 중입니다.")
+    const spec = cliInstallSpec(provider)
+    if (this.confirmInstall) {
+      const ok = await this.confirmInstall(spec)
+      if (!ok) {
+        return {
+          provider,
+          installed: false,
+          canceled: true,
+          command: spec.displayCommand,
+          message: "공식 CLI 설치를 취소했습니다.",
+        }
+      }
+    }
+    const controller = new AbortController()
+    this.installing.set(provider, controller)
+    try {
+      const result = await this.runInstallCli(provider, controller.signal)
+      if (result.installed) {
+        const existing = this.store.list("accounts").filter((a) => a.provider === provider)
+        for (const account of existing) {
+          await this.accountAction(account.id, "status").catch(() => {})
+        }
+      }
+      return result
+    } finally {
+      this.installing.delete(provider)
+    }
+  }
+
   buildWebHandoff(sessionId: string): string {
     const events = this.store.transcript(sessionId, 0, 80)
     const turns = extractTranscript(events)
@@ -442,6 +488,7 @@ export class ProviderRouter {
 
   close() {
     for (const controller of this.active.values()) controller.abort(new Stop("paused", "앱 종료"))
+    for (const controller of this.installing.values()) controller.abort(new Stop("paused", "앱 종료"))
     this.remoteControl.close()
     this.codex.close()
   }

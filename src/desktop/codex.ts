@@ -156,7 +156,7 @@ export async function connectCodex(executable: string, home: string, signal: Abo
   }
   try {
     await rpc.call("initialize", {
-      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.3.0" },
+      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.3.1" },
       capabilities: { experimentalApi: false },
     })
     send({ method: "initialized", params: {} })

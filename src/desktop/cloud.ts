@@ -18,7 +18,7 @@ import type { Runtime } from "../core/runtime.ts"
 import { uid } from "../core/store.ts"
 
 export function installedBrowsers(): Partial<Record<Browser, string>> {
-  const browsers: Partial<Record<Browser, string>> = {}
+  const browsers: Partial<Record<Browser, string>> = { default: "default" }
   function find(browser: Browser, choices: string[]) {
     const executable = choices.find((p) => path.isAbsolute(p) && existsSync(p))
     if (executable) browsers[browser] = executable
@@ -30,19 +30,19 @@ export function installedBrowsers(): Partial<Record<Browser, string>> {
       process.env.LOCALAPPDATA,
     ].filter((dir): dir is string => !!dir)
     find(
-      "edge",
-      bases.map((base) => path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")),
-    )
-    find(
       "chrome",
       bases.map((base) => path.join(base, "Google", "Chrome", "Application", "chrome.exe")),
+    )
+    find(
+      "edge",
+      bases.map((base) => path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")),
     )
   } else if (process.platform === "darwin") {
     find("chrome", ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"])
     find("edge", ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"])
   } else {
-    find("chromium", ["/usr/bin/chromium", "/usr/bin/chromium-browser"])
     find("chrome", ["/usr/bin/google-chrome"])
+    find("chromium", ["/usr/bin/chromium", "/usr/bin/chromium-browser"])
     find("edge", ["/usr/bin/microsoft-edge"])
   }
   return browsers
@@ -51,6 +51,7 @@ export function installedBrowsers(): Partial<Record<Browser, string>> {
 interface BrowserHost {
   browsers: Partial<Record<Browser, string>>
   open(executable: string, args: string[]): Promise<void>
+  openExternal?(url: string): Promise<void>
   copy(prompt: string): void
   disconnect?(id: string): Promise<void>
   confirmDelete(name: string): Promise<boolean>
@@ -76,9 +77,9 @@ export class CloudProfiles {
   browsers() {
     return Object.keys(this.host.browsers) as Browser[]
   }
-  add(provider: unknown, alias: unknown, browser: Browser) {
+  add(provider: unknown, alias: unknown, browser: Browser, isolatedBrowser = false) {
     check(isProvider(provider), "지원하지 않는 서비스입니다.")
-    check(this.browsers().includes(browser), "Microsoft Edge 또는 Chrome을 설치하고 앱을 다시 여세요.")
+    check(this.browsers().includes(browser), "사용할 브라우저를 확인하고 앱을 다시 여세요.")
     check(
       typeof alias === "string" &&
         alias.trim().length > 0 &&
@@ -93,7 +94,13 @@ export class CloudProfiles {
         .some((a) => a.provider === provider && a.name.toLowerCase() === name.toLowerCase()),
       "이 서비스에 이미 등록한 별칭입니다.",
     )
-    const account = { id: uid(), provider, name, browser }
+    const account: WebAccount = {
+      id: uid(),
+      provider,
+      name,
+      browser,
+      ...(isolatedBrowser && browser !== "default" ? { isolatedBrowser: true } : {}),
+    }
     this.local.store.put("accounts", account)
     return account
   }
@@ -118,8 +125,25 @@ export class CloudProfiles {
     return target
   }
   private async open(account: WebAccount, url: string) {
+    check(new URL(url).protocol === "https:", "안전한 HTTPS 주소만 열 수 있습니다.")
+    if (!account.isolatedBrowser) {
+      if (account.browser === "default" || !this.host.browsers[account.browser]) {
+        if (this.host.openExternal) {
+          await this.host.openExternal(url)
+          return
+        }
+        const fallback = this.host.browsers.chrome ?? this.host.browsers.edge ?? this.host.browsers.chromium
+        check(fallback, "열 수 있는 브라우저를 찾을 수 없습니다.")
+        await this.host.open(fallback, [url])
+        return
+      }
+      const exe = this.host.browsers[account.browser]!
+      // Open directly in the user's already-running browser window as a new tab.
+      await this.host.open(exe, [url])
+      return
+    }
     const exe = this.host.browsers[account.browser]
-    check(exe, browserNames[account.browser] + " 브라우저를 찾을 수 없습니다. 설치 후 다시 시도하세요.")
+    check(exe && exe !== "default", browserNames[account.browser] + " 브라우저를 찾을 수 없습니다. 설치 후 다시 시도하세요.")
     const profile = this.profilePath(account)
     if (!existsSync(profile)) mkdirSync(profile, { mode: 0o700 })
     await this.host.open(exe, [
