@@ -106,9 +106,9 @@ export class CloudProfiles {
     )
     return account
   }
-  private browserPath(account: WebAccount) {
+  private profilePath(account: WebAccount, kind: "browser-profiles" | "codex" = "browser-profiles") {
     // The app's data directory cannot be approved as a workflow resource.
-    const parent = path.join(this.local.data, "browser-profiles")
+    const parent = path.join(this.local.data, kind)
     if (!existsSync(parent)) mkdirSync(parent, { mode: 0o700 })
     const target = path.join(directory(parent), account.id)
     if (existsSync(target)) check(directory(target) === target, "브라우저 폴더를 확인하세요.")
@@ -117,7 +117,7 @@ export class CloudProfiles {
   private async open(account: WebAccount, url: string) {
     const exe = this.host.browsers[account.browser]
     check(exe, browserNames[account.browser] + " 브라우저를 찾을 수 없습니다. 설치 후 다시 시도하세요.")
-    const profile = this.browserPath(account)
+    const profile = this.profilePath(account)
     if (!existsSync(profile)) mkdirSync(profile, { mode: 0o700 })
     await this.host.open(exe, [
       "--user-data-dir=" + profile,
@@ -141,10 +141,12 @@ export class CloudProfiles {
     const account = this.get(id)
     if (!(await this.host.confirmDelete(account.name))) return false
     if (account.provider === "codex") await this.host.disconnect?.(id)
-    const folder = this.browserPath(account)
+    const folder = this.profilePath(account)
+    const cli = account.provider === "codex" ? this.profilePath(account, "codex") : null
     try {
       // Only the generated, validated profile is eligible for removal.
       rmSync(folder, { recursive: true, force: true })
+      if (cli) rmSync(cli, { recursive: true, force: true })
     } catch {
       throw new Error("이 계정의 브라우저 창을 모두 닫고 다시 시도하세요.")
     }

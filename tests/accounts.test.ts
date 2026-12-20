@@ -89,6 +89,24 @@ test("browser identities persist independently and the app never sends the draft
   assert.equal(restored.app.overview().accounts.length, 1)
 })
 
+test("a new session keeps its account but never reuses the old task or transcript", (t) => {
+  const { app, profiles, session } = setup(t)
+  const account = profiles.add("claude", "연구", "edge")
+  profiles.select(session, account.id)
+  profiles.link(session, account.id, "https://claude.ai/code/session_1234567890")
+  const next = app.new_session()
+  assert.equal(next.cloudAccount, account.id)
+  assert.equal(next.cloudLinks, undefined)
+  assert.deepEqual(app.session(next.id).events, [])
+  const codex = profiles.add("codex", "개인", "edge")
+  profiles.select(next.id, codex.id, true)
+  const direct = app.new_session()
+  assert.equal(direct.cloudAccount, codex.id)
+  assert.equal(direct.direct, true)
+  profiles.select(direct.id, null)
+  assert.equal(app.new_session().cloudAccount, undefined)
+})
+
 test("Gemini cloud and Command Code sign-in are separated from billed execution and untrusted URLs", async (t) => {
   const { profiles, session, opened } = setup(t)
   const g = profiles.add("gemini", "Google", "edge")
@@ -299,6 +317,12 @@ test(
     try {
       const raw = (await rpc.call("account/read", { refreshToken: false })) as { account: unknown }
       assert.equal(raw.account, null)
+      // Resolve the official OAuth URL locally, then close the loopback listener
+      // without opening a browser, sending a prompt or supplying credentials.
+      const login = loginDestination(await rpc.call("account/login/start", { type: "chatgpt" }))
+      assert.deepEqual(await rpc.call("account/login/cancel", { loginId: login.loginId }), {
+        status: "canceled",
+      })
     } finally {
       await rpc.close()
     }

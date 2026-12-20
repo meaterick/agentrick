@@ -57,20 +57,28 @@ export class Runtime implements Operations {
       throw err
     }
   }
-  private createSession() {
-    const session = {
+  private createSession(previous?: Session) {
+    const session: Session = {
       id: uid(),
       name: "새 세션",
       resource: "demo",
       files: ["sample.txt"],
       profiles: structuredClone(defaults),
     }
+    // Reuse the visible provider, never a previous thread or cloud task.
+    if (!this.remote && previous?.cloudAccount) {
+      session.cloudAccount = previous.cloudAccount
+      if (previous.direct) session.direct = true
+    }
     this.store.put("sessions", session)
     this.store.put("settings", { id: "desktop", session: session.id })
     return session
   }
   new_session() {
-    return this.store.transaction(() => this.createSession())
+    return this.store.transaction(() => {
+      const previous = this.store.get("settings", "desktop").session
+      return this.createSession(this.store.get("sessions", previous))
+    })
   }
   select_session(id: string) {
     const session = this.store.get("sessions", id)

@@ -86,6 +86,7 @@ function App() {
   const busy = !!running || sending
   const text = sessionId ? (drafts[sessionId] ?? "") : ""
   const cursor = useRef(0)
+  const recall = useRef(0)
   const refresh = useCallback(async () => {
     const next = await call("overview")
     setOverview(next)
@@ -110,6 +111,7 @@ function App() {
   useEffect(() => {
     if (!sessionId) return
     cursor.current = 0
+    recall.current = 0
     setConversation(undefined)
     setRunId(undefined)
     prompt.current?.focus()
@@ -184,7 +186,8 @@ function App() {
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
   }, [newSession])
-  function updateText(value: string) {
+  function updateText(value: string, historyPosition = 0) {
+    recall.current = historyPosition
     setCommandIndex(0)
     if (sessionId) setDrafts((old) => ({ ...old, [sessionId]: value }))
   }
@@ -262,6 +265,20 @@ function App() {
         return
       }
     }
+    if (
+      (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      (!text || recall.current > 0)
+    ) {
+      const history = events.filter(
+        (e) => e.kind === "user" || e.kind === "cloud_draft" || e.kind === "cloud_pending",
+      )
+      const index = Math.max(0, Math.min(history.length, recall.current + (event.key === "ArrowUp" ? 1 : -1)))
+      event.preventDefault()
+      updateText(index ? String(history.at(-index)!.body.text) : "", index)
+      return
+    }
     if (event.key === "Escape") {
       if (running) control(running.id, "cancel")
       else {
@@ -310,6 +327,7 @@ function App() {
   const sessionName = session.name === "New session" ? "새 세션" : session.name
   const folderName = resource?.id === "demo" ? "예제 프로젝트" : resource?.name
   const model = catalog[session.profiles.order[0]]?.name ?? session.profiles.order[0]
+  const accountById = new Map(overview.accounts.map((item) => [item.id, item]))
   const filtered = overview.sessions.filter((s) => s.name.toLowerCase().includes(query.toLowerCase()))
   const selectExample = async () => {
     const nextProfile = { ...session.profiles, order: ["mock-a", "mock-shared", "mock-b"] }
@@ -412,7 +430,11 @@ function App() {
                 className={!editor && item.id === sessionId ? "chosen" : ""}
                 onClick={() => showSession(item.id)}
               >
-                <MessageSquare />
+                {item.cloudAccount && accountById.has(item.cloudAccount) ? (
+                  <ServiceMark provider={accountById.get(item.cloudAccount)!.provider} />
+                ) : (
+                  <MessageSquare />
+                )}
                 <span>{item.name === "New session" ? "새 세션" : item.name}</span>
                 {item.id === sessionId && busy && <i className="pulse" />}
               </button>
@@ -527,7 +549,10 @@ function App() {
                           ? "작업을 입력하거나 / 를 눌러 명령어를 확인하세요"
                           : "이어서 작업을 요청하세요…"
                   }
-                  onChange={(e) => updateText(e.target.value)}
+                  onChange={(e) => {
+                    setHelp(false)
+                    updateText(e.target.value)
+                  }}
                   onKeyDown={onInput}
                 />
                 <div className="composer-tools">

@@ -1,18 +1,50 @@
 # Agentrick
 
-Windows 10/11 x64에서 사용하는 한국어 데스크톱 앱입니다. Electron, React, TypeScript를 사용하며 세션과 워크플로 실행은 내장 SQLite에 기록합니다. 시작 화면과 모의 프로필, 내장 예제는 오프라인에서 동작합니다. 기본 프로필은 요청과 이전 문맥, 선택한 파일 내용을 정해진 형식으로 보여 줍니다. 현재 연결된 실제 AI 모델은 없습니다.
+Windows 10/11 x64용 한국어 데스크톱 앱입니다. Electron, React, TypeScript를 사용합니다. 대화와 워크플로 실행 내역은 PC의 SQLite에 보관합니다. 처음 열면 빈 로컬 세션으로 시작합니다. 모의 프로필과 내장 예제는 인터넷과 계정 없이 실행할 수 있습니다.
 
 ## Windows 설치 및 실행
 
-1. [Desktop verification](https://github.com/meaterick/agentrick/actions/workflows/desktop.yml)에서 성공한 TypeScript 빌드의 **Agentrick-Windows-x64** 압축 파일을 받습니다. Actions 다운로드에는 GitHub 로그인이 필요합니다. [Releases](https://github.com/meaterick/agentrick/releases)에 정식 버전이 게시된 경우 설치 파일을 바로 받을 수 있습니다.
-2. 압축을 풀고 **Agentrick-Setup-1.0.0.exe**를 실행합니다. 설치 파일에 앱 실행 환경이 포함되어 Python이나 Node.js를 별도로 설치할 필요가 없습니다. 코드 서명 인증서가 없는 빌드는 Windows에서 게시자 경고가 표시될 수 있습니다.
-3. 시작 메뉴 또는 바탕 화면에서 **Agentrick**을 실행합니다. 삭제할 때는 Windows 설정의 **설치된 앱**에서 Agentrick을 선택합니다.
+1. [최신 릴리스](https://github.com/meaterick/agentrick/releases/latest)의 **Assets**에서 `Agentrick-Setup-버전.exe`를 내려받아 실행합니다. 설치 파일에는 Electron과 Windows x64용 공식 Codex CLI가 포함됩니다. Windows에서 확인되지 않은 게시자 경고가 표시될 수 있습니다.
+2. 시작 메뉴 또는 바탕 화면에서 **Agentrick**을 실행합니다. 기존 설치자는 **업데이트 → 업데이트 확인 → 설치 및 재시작**으로 업데이트할 수 있습니다.
+3. 바로 시험하려면 **작업 파일 읽기**를 누른 다음 **Enter**를 누릅니다. Mock은 요청, 이전 문맥과 선택 파일의 내용을 정해진 형식으로 출력합니다.
 
 기존 Python 앱을 종료한 뒤 새 앱을 시작하세요. 기존 기본 경로인 `%LOCALAPPDATA%\agentrick`의 `agentrick.sqlite3`과 작업 폴더를 그대로 사용합니다. 기존 앱의 `.worker.lock` 파일이 있으면 최초 실행 시 `before-typescript.sqlite3` 백업을 만듭니다. 별도 데이터 폴더는 `--data "D:\AgentrickData"`로 지정합니다.
 
-### 세션
+## 계정을 한 번 연결하고 다시 쓰기
 
-- 아래쪽 입력창에서 **Enter**로 요청을 보냅니다. **Shift + Enter**로 줄을 바꿉니다. 응답 중에는 전송 버튼이 중지 버튼으로 바뀝니다. **Ctrl + N**은 새 세션, **Ctrl + K**는 세션 검색입니다.
+1. 세션에서 `/login`을 입력하거나 **계정 및 클라우드**를 엽니다. 이미 계정이 있다면 **계정 추가**를 누릅니다.
+2. 서비스를 선택하고 `개인`, `회사`처럼 구별할 수 있는 별칭을 입력합니다. Edge 또는 Chrome을 선택하고 **프로필 만들기**를 누릅니다. 같은 서비스도 여러 개 등록할 수 있습니다.
+3. 아래 표에서 사용할 연결 방식을 확인합니다. 계정별 전용 브라우저 창에서 공급자의 로그인 절차를 완료하세요. 브라우저 세션은 공급자가 만료시키거나 사용자가 로그아웃할 때까지 재사용합니다. 프로필을 만드는 것만으로 로그인이 완료되지는 않습니다.
+4. 세션을 다시 열면 마지막으로 선택한 계정과 작업 링크가 복원됩니다. 새 세션은 계정과 실행 방식만 이어받습니다. 로컬 예제를 실행하려면 **로컬 PC로 전환**을 누릅니다.
+
+| 서비스 | 앱에서 사용할 수 있는 기능 | 구독과 추가 과금 확인 |
+| --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/app-server) | ChatGPT 로그인, 잔여량 확인, 조건부 직접 대화와 [Codex Cloud](https://developers.openai.com/codex/cloud) 제출, 공식 웹 열기 | 개인 Plus·Pro에서 포함량 사용 가능, 추가 크레딧 0, 자동 충전 해제를 확인해야 직접 실행 가능 |
+| [Claude Code](https://code.claude.com/docs/en/claude-code-on-the-web) | 공식 웹 로그인, 사용량 설정, 클라우드 작업 링크 | [인증 정책](https://code.claude.com/docs/en/legal-and-compliance)에 따라 공식 화면에서 전송. Settings → Usage에서 추가 크레딧 사용 여부 확인 |
+| [Gemini](https://antigravity.google/docs/remote-agents/) | Google Antigravity 공식 웹 로그인과 Remote Agents 작업 링크 | 개인 Google AI Pro·Ultra에서 Settings → Models → Enable AI credit overages를 끄고 사용할 프로젝트와 모델 선택. CLI의 원격 모드는 비대화형 출력을 지원하지 않음 |
+| [Command Code / DeepSeek](https://commandcode.ai/docs/cloud) | 공식 로그인과 사용량 확인 | Cloud 실행 요금이 시간당 $0.10이며 [추가 크레딧](https://commandcode.ai/docs/resources/usage-limits)이 소비될 수 있어 직접 실행과 클라우드 실행 차단 |
+
+### Codex 구독으로 직접 대화
+
+**Codex → ChatGPT 연결**을 누르고 공식 브라우저에서 로그인합니다. **사용량 설정**에서 자동 충전을 끈 뒤 앱의 확인란을 선택하고 **구독으로 직접 대화**를 누릅니다. 다음 요청부터 구독 상태를 다시 조회합니다. `/usage`로 계정 패널을 열면 Codex의 남은 한도와 갱신 시각을 볼 수 있습니다.
+
+- CLI가 ChatGPT 로그인, 개인 Plus·Pro, 서버의 포함량 허용 신호, 유효한 한도 및 추가 크레딧 잔액 0을 확인해 주는 경우에만 전송합니다. 사용량 정보가 없거나 오래되었거나 한도가 소진되면 이유를 표시하고 멈춥니다. 다른 계정으로 자동 전환하지 않습니다.
+- [자동 충전 설정](https://help.openai.com/en/articles/12642688)은 CLI가 알려 주지 않아 사용자가 직접 확인합니다. 이 설정을 바꾸기 전에 직접 연결을 해제하세요. 웹에서 사용자가 직접 보낸 요청이나 제출 뒤에 바뀐 계정 설정은 앱이 통제할 수 없습니다.
+- 직접 대화는 입력한 텍스트를 전달하고 응답을 스트리밍합니다. 후속 요청은 계정별 Codex 스레드 ID로 재개합니다. 승인 폴더와 다른 세션의 대화는 업로드하지 않습니다. 로컬 파일 편집, 워크플로 노드와 자동 모델 인계에는 모의 프로필만 사용합니다.
+- 비밀번호나 API 키를 Agentrick에 입력할 필요가 없습니다. 공식 CLI가 계정별로 분리된 설정과 OS 보안 저장소를 사용합니다. 공식 웹의 인증은 별도 브라우저 프로필에서 처리합니다. 계정을 삭제하려면 해당 창을 모두 닫고 계정 패널의 휴지통을 누릅니다. 로컬 대화 내역과 서비스에 남은 작업은 별도로 유지됩니다.
+
+### PC를 끈 뒤에도 실행
+
+**Codex 직접 연결**에서는 먼저 공식 사이트에서 저장소와 Cloud 환경을 설정합니다. Agentrick에서 요청을 입력한 다음 **클라우드 실행**을 누르고 환경 이름 또는 ID, 원격 브랜치와 요청을 확인해 제출합니다. 접수되면 작업 링크가 세션에 저장됩니다. **작업 상태 확인**으로 상태를 조회하고 공식 작업 화면에서 결과를 열거나 후속 요청을 보냅니다. 접수 결과가 불확실하면 재시도 전에 공급자의 작업 목록을 확인하세요.
+
+**공식 웹**을 이용하려면 **공식 로그인 → 공식 클라우드 선택**을 누릅니다. 요청을 작성하고 **복사하고 열기**를 누르면 요청이 클립보드에 복사됩니다. 공식 창에서 계정, 추가 과금 설정과 저장소를 확인한 뒤 **Ctrl + V**로 붙여 넣고 전송하세요. 시작한 작업 주소를 **작업 링크 연결**에 붙여 넣으면 이후 같은 계정으로 다시 엽니다. 주소의 쿼리와 프래그먼트는 저장하지 않습니다.
+
+공급자 쪽에서 작업 접수를 확인한 뒤 PC를 끌 수 있습니다. 개인 SSH 서버는 필요 없습니다. 로컬 대화와 로컬 워크플로는 PC에서 실행되며 원격 작업으로 자동 전환되지 않습니다. 기존 별도 워커는 호환성 테스트용으로 소스에 남아 있습니다.
+
+## 세션
+
+- **Enter**로 전송하고 **Shift + Enter**로 줄을 바꿉니다. **Esc** 또는 중지 버튼으로 실행을 중지합니다. 빈 입력창에서 ↑와 ↓로 이전 요청을 살펴봅니다.
+- `/`를 누른 뒤 방향키와 **Tab**으로 명령을 완성합니다. `/login`, `/usage`, `/model`, `/resume`, `/new`, `/clear`, `/workflow`, `/help`를 지원합니다. **Ctrl + N**은 새 세션, **Ctrl + K**는 세션 검색입니다.
 - 입력창의 폴더 이름을 눌러 프로젝트를 등록하고 읽기 전용 또는 읽기 및 쓰기를 승인합니다. 작업 파일에는 폴더 기준 상대 경로를 한 줄에 하나씩 최대 16개까지 지정합니다. 기존 하위 폴더의 UTF-8 텍스트 파일을 파일당 256 KiB까지 지원합니다. 기본 폴더는 `%LOCALAPPDATA%\agentrick\project`입니다.
 - 빈 세션의 **모델 인계 예제**를 선택하고 요청을 전송합니다. Mock A가 `sample.txt`를 수정하고 새 파일을 만든 뒤 한도가 소진됩니다. 같은 그룹의 A2를 건너뛰고 Mock B가 작업을 이어받습니다. 대화에서 변경 파일을 눌러 diff를 확인합니다. 앱을 종료했다가 다시 열고 `인계한 작업 파일을 보여 줘.`라고 입력하면 Mock B가 두 파일을 읽어 보여 줍니다.
 - **실행 기록**에서 로그, 입력값, 결과, 실행 ID와 노드별 시도를 확인합니다. 일시정지는 실행 중인 노드가 끝나면 적용됩니다. 중단된 쓰기는 결과를 확인한 다음 완료 처리하거나 재시도를 준비하고 실행을 재개합니다. `--slots 1`을 지정하면 동시 실행 슬롯을 한 개로 제한합니다.
@@ -46,36 +78,6 @@ npm start
 npm run dist:win
 ```
 
-빌드 결과는 `release\Agentrick-Setup-1.0.0.exe`와 `release\win-unpacked\Agentrick.exe`입니다. Windows CI는 설치기를 실행하고 설치된 앱에 대해 화면 테스트를 수행합니다. 새 버전 배포 시 `package.json`과 잠금 파일의 버전을 올리고 일치하는 `vX.Y.Z` 태그를 푸시하면 Windows 검증을 거친 설치기가 GitHub Releases에 게시됩니다.
+빌드 결과는 `release\Agentrick-Setup-1.1.0.exe`와 `release\win-unpacked\Agentrick.exe`입니다. Windows CI는 설치기를 실행하고 설치된 앱에서 화면 테스트를 수행합니다. 배포 시 `package.json`과 잠금 파일의 버전을 올리고 일치하는 `vX.Y.Z` 태그를 푸시하면 Windows 검증을 거친 설치기가 GitHub Releases에 게시됩니다.
 
-## PC를 끈 뒤에도 실행
-
-독립적으로 가동되는 Linux 호스트에 Node.js 24를 설치합니다. 빌드의 **Agentrick-Worker** 압축 파일에 든 `worker.cjs`를 `~/agentrick/dist/worker.cjs`에 배치하거나 저장소에서 `npm ci`와 `npm run build`를 실행합니다. 워커는 해당 호스트의 SQLite와 작업 폴더를 사용합니다. 원격에서 작업할 파일은 호스트에 미리 배치합니다.
-
-```bash
-cd ~/agentrick
-mkdir -p ~/.config/agentrick ~/.config/systemd/user
-chmod 700 ~/.config/agentrick
-node dist/worker.cjs init-token ~/.config/agentrick/worker.token
-install -m 644 deploy/agentrick.service ~/.config/systemd/user/agentrick.service
-systemctl --user daemon-reload
-systemctl --user enable --now agentrick.service
-```
-
-서비스 파일의 `/usr/bin/node`를 실제 설치 경로에 맞춥니다. 호스트 관리자는 `loginctl enable-linger <사용자명>`으로 로그아웃 후에도 사용자 서비스를 유지할 수 있습니다. 새 프로젝트 등록은 서비스를 중지한 상태에서 실행합니다. 읽기 전용은 `--write`를 생략합니다.
-
-```bash
-node dist/worker.cjs approve --data ~/.local/share/agentrick-worker --write MyProject /path/to/project
-```
-
-Windows에서 SSH 터널을 열고 앱의 **로컬 PC** 메뉴에서 워커에 연결합니다.
-
-```powershell
-ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 user@cloud-host
-```
-
-토큰은 Windows에서 Electron safeStorage로 암호화해 저장합니다. 기존 Python 앱의 워커 토큰은 처음 연결할 때 다시 입력하세요. **클라우드 워커**로 연결된 상태에서 작업을 시작합니다. PC가 꺼진 동안 원격 워커가 실행하고 재연결하면 세션과 결과를 다시 열 수 있습니다.
-
-## 모델 지원 범위
-
-기본 응답과 인계는 로컬 모의 프로필을 사용합니다. 실제 구독 사용량만 적용되는지 확인할 수 없어 Codex, Claude Code, Antigravity/Gemini, Command Code/DeepSeek는 비활성화했습니다. **실행 프로필 → 구독 CLI 연결 상태**에서 사유를 확인할 수 있습니다.
+자동 테스트는 공식 CLI의 비로그인 상태와 로그인 시작·취소를 실제로 확인합니다. 로그인 완료 뒤의 잔여량 조회, 메시지 스트리밍, 스레드 재개 및 클라우드 제출은 모의 응답으로 검증합니다. 실제 공급자 계정과 결제는 자동 테스트에서 사용하지 않습니다.

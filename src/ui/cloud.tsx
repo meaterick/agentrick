@@ -144,7 +144,9 @@ export function Accounts({ accounts, session, close, refresh, busy }: Props) {
             <button
               key={item.id}
               disabled={waiting}
-              onClick={() => choose(item.id)}
+              onClick={() => {
+                if (item.id !== selected) choose(item.id)
+              }}
               className={item.id === selected ? "chosen" : ""}
             >
               <ServiceMark provider={item.provider} />
