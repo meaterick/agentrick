@@ -7,6 +7,8 @@ import { uid } from "./store.ts"
 
 export type Snapshot = Record<string, string | null>
 export interface Cursor {
+  thread?: string
+  identity?: string
   baseline?: Snapshot
   changes?: Change[]
   groups?: string[]

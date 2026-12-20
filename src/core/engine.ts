@@ -18,6 +18,7 @@ import { Store, uid } from "./store.ts"
 
 type ExecutionStep = Step & { cursor: Cursor; request?: string }
 export type Job = Omit<Run, "resources" | "steps"> & {
+  subscription?: string
   session: string
   resources: Record<string, Folder>
   files: string[]
@@ -61,6 +62,12 @@ function cancelRemaining(job: Job) {
 
 export class Engine {
   readonly store: Store
+  direct?: (
+    job: Job,
+    signal: AbortSignal,
+    save: () => void,
+    event: (kind: string, body: Entry["body"]) => void,
+  ) => Promise<string>
   private jobs = new Map<string, Scheduled>()
   private busy = new Set<Promise<void>>()
   private writers = new Set<string>()
@@ -339,60 +346,72 @@ export class Engine {
       }
       const resource = node?.resource && job.resources[node.resource]
       const file = String(values.path)
-      switch (node?.type) {
-        case "read":
-          check(resource, "폴더가 연결되지 않았습니다.")
-          step.outputs = { text: readFile(resource, file)! }
-          break
-        case "write":
-        case "save":
-          check(resource, "폴더가 연결되지 않았습니다.")
-          this.write(job, key, resource, file, String(values.text), values)
-          step.outputs = values
-          break
-        case "test": {
-          const passed = String(values.text).includes(String(values.contains))
-          step.outputs = {
-            passed,
-            summary: passed ? "PASS: 예상한 문자열을 찾았습니다." : "FAIL: 예상한 문자열이 없습니다.",
-          }
-          this.store.append(job, "test", { node: key, ...step.outputs })
-          break
-        }
-        case "condition":
-          step.outputs = { passed: values.value }
-          break
-        case "join":
-        case "parallel":
-          step.outputs = { done: true }
-          break
-        default: {
-          const folder = job.resources[node ? "$session" : "session"]
-          const settings = job.node_profiles?.[key] ?? job.profiles
-          const previous = job.previous ?? this.store.history(job.session, "user").map((e) => String(e.text))
-          const assistant = this.store
-            .history(job.session, "result")
-            .filter((e) => e.node === "message")
-            .map((e) => String(e.text))
-          step.outputs = await runAgent({
-            goal: clean(job.prompt ?? String(values.prompt)),
-            previous,
-            assistant,
-            tests: this.store.history(job.session, "test"),
-            settings: node?.profile ? { ...settings, order: [node.profile] } : settings,
-            resource: folder,
-            files: job.files,
-            cursor: step.cursor,
+      if (job.subscription) {
+        check(!node && this.direct, "구독 프로필을 사용할 수 없습니다.")
+        step.outputs = {
+          text: await this.direct(
+            job,
             signal,
-            save: () => this.save(job),
-            event: (kind, body) => this.store.append(job, kind, { node: key, ...body }),
-            write: (name, text) => {
-              check(job.files.includes(name), "승인 범위 밖의 파일입니다.")
-              this.write(job, key, folder, name, text, null)
-            },
-          })
+            () => this.save(job),
+            (kind, body) => this.store.append(job, kind, { node: key, ...body }),
+          ),
         }
-      }
+      } else
+        switch (node?.type) {
+          case "read":
+            check(resource, "폴더가 연결되지 않았습니다.")
+            step.outputs = { text: readFile(resource, file)! }
+            break
+          case "write":
+          case "save":
+            check(resource, "폴더가 연결되지 않았습니다.")
+            this.write(job, key, resource, file, String(values.text), values)
+            step.outputs = values
+            break
+          case "test": {
+            const passed = String(values.text).includes(String(values.contains))
+            step.outputs = {
+              passed,
+              summary: passed ? "PASS: 예상한 문자열을 찾았습니다." : "FAIL: 예상한 문자열이 없습니다.",
+            }
+            this.store.append(job, "test", { node: key, ...step.outputs })
+            break
+          }
+          case "condition":
+            step.outputs = { passed: values.value }
+            break
+          case "join":
+          case "parallel":
+            step.outputs = { done: true }
+            break
+          default: {
+            const folder = job.resources[node ? "$session" : "session"]
+            const settings = job.node_profiles?.[key] ?? job.profiles
+            const previous =
+              job.previous ?? this.store.history(job.session, "user").map((e) => String(e.text))
+            const assistant = this.store
+              .history(job.session, "result")
+              .filter((e) => e.node === "message")
+              .map((e) => String(e.text))
+            step.outputs = await runAgent({
+              goal: clean(job.prompt ?? String(values.prompt)),
+              previous,
+              assistant,
+              tests: this.store.history(job.session, "test"),
+              settings: node?.profile ? { ...settings, order: [node.profile] } : settings,
+              resource: folder,
+              files: job.files,
+              cursor: step.cursor,
+              signal,
+              save: () => this.save(job),
+              event: (kind, body) => this.store.append(job, kind, { node: key, ...body }),
+              write: (name, text) => {
+                check(job.files.includes(name), "승인 범위 밖의 파일입니다.")
+                this.write(job, key, folder, name, text, null)
+              },
+            })
+          }
+        }
       step.state = node?.delegate ? "delegated" : "complete"
       step.effect = null
       attempt.state = step.state

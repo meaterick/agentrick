@@ -3,10 +3,13 @@ import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync } from "node:fs"
 import path from "node:path"
 import type { Entry, Folder, Session, Workflow } from "../shared/model.ts"
+import type { WebAccount } from "../shared/cloud.ts"
 import type { Job } from "./engine.ts"
 import { check } from "../shared/safety.ts"
 
 type Records = {
+  accounts: WebAccount
+  approvals: { id: string; identity: string }
   sessions: Session
   resources: Folder
   workflows: Workflow
@@ -111,7 +114,11 @@ export class Store {
       .all()
       .map((row) => JSON.parse(String(row.body)))
   }
-  append(job: Job, kind: string, body: Entry["body"]) {
+  deleteAccount(id: string) {
+    this.db.prepare("DELETE FROM records WHERE kind='approvals' AND id=?").run(id)
+    this.db.prepare("DELETE FROM records WHERE kind='accounts' AND id=?").run(id)
+  }
+  append(job: Pick<Job, "id" | "session">, kind: string, body: Entry["body"]) {
     this.db
       .prepare("INSERT INTO events(session,run,kind,body,stamp) VALUES (?,?,?,?,?)")
       .run(job.session, job.id, kind, JSON.stringify(body), Date.now() / 1000)

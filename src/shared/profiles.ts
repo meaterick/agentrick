@@ -15,21 +15,25 @@ export const catalog: Overview["catalog"] = {
   "mock-failure": mock("Mock · 일반 오류", "mock-failure"),
   "mock-unknown": mock("Mock · 분류 불가", "mock-unknown"),
   "mock-policy": mock("Mock · 정책 중단", "mock-policy"),
-  codex: { name: "Codex", group: "codex", reason: "비대화형 실행 시 별도 크레딧 사용 차단 여부 미확인" },
+  codex: {
+    name: "Codex",
+    group: "codex",
+    reason: "포함량 소진 뒤 기존 크레딧이 자동으로 사용될 수 있습니다.",
+  },
   claude: {
     name: "Claude Code",
     group: "claude",
-    reason: "비대화형 실행 시 추가 사용량 과금 차단 여부 미확인",
+    reason: "공식 웹에서 직접 로그인해야 하며 추가 사용량 설정은 앱에서 확인할 수 없습니다.",
   },
   gemini: {
     name: "Antigravity / Gemini",
     group: "google",
-    reason: "로컬 비대화형 실행의 구독 전용 과금 미확인",
+    reason: "Antigravity 원격 에이전트는 비대화형 출력 모드를 지원하지 않습니다.",
   },
   deepseek: {
     name: "Command Code / DeepSeek",
     group: "deepseek",
-    reason: "공식 로컬 비대화형 실행과 구독 적용 미확인",
+    reason: "추가 크레딧 사용을 차단할 수 없고 클라우드 실행에는 시간 요금이 붙습니다.",
   },
 }
 export const defaults: Preferences = { order: ["mock"], retries: 2, delay_ms: 100 }

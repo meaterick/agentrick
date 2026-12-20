@@ -1,12 +1,14 @@
-import { app, BrowserWindow, Menu, dialog, ipcMain, safeStorage, shell, session } from "electron"
+import { app, BrowserWindow, Menu, dialog, ipcMain, clipboard, shell, session } from "electron"
 import { parseArgs } from "node:util"
-import { readFileSync, writeFileSync, existsSync, statSync } from "node:fs"
+import { readFileSync, writeFileSync, statSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { Runtime, dispatch } from "../core/runtime.ts"
-import { Remote } from "../core/remote.ts"
+import { connectCodex, Subscriptions, runCodexCloud } from "./codex.ts"
+import { CloudProfiles, installedBrowsers, openBrowser } from "./cloud.ts"
+import type { AccountPage, Browser } from "../shared/cloud.ts"
 import { directory } from "../core/files.ts"
 import { parseGraph, validate } from "../shared/graph.ts"
 import { check, errorText } from "../shared/safety.ts"
@@ -26,28 +28,13 @@ const data = path.resolve(
 const page = path.join(__dirname, "index.html")
 let window: BrowserWindow
 let runtime: Runtime | undefined
-let remote: Remote | undefined
+let cloud: CloudProfiles
+let subscriptions: Subscriptions
 let update: Release | undefined
 let installing = false
 let exiting = false
 
-async function connect(port: number, provided: string) {
-  check(Number.isInteger(port) && port > 0 && port < 65536, "포트를 확인하세요.")
-  const vault = path.join(app.getPath("userData"), `worker-${port}.bin`)
-  const secure =
-    safeStorage.isEncryptionAvailable() &&
-    (process.platform !== "linux" || safeStorage.getSelectedStorageBackend() !== "basic_text")
-  const token =
-    provided || (secure && existsSync(vault) ? safeStorage.decryptString(readFileSync(vault)) : "")
-  const worker = new Remote(port, token)
-  const overview = await worker.call("overview", [])
-  if (secure && provided) writeFileSync(vault, safeStorage.encryptString(token), { mode: 0o600 })
-  remote = worker
-  return overview
-}
-
 async function chooseFolder(local: Runtime) {
-  check(!remote, "원격 폴더는 워커 호스트에서 등록하세요.")
   const { filePaths, canceled } = await dialog.showOpenDialog(window, {
     title: "작업 폴더 선택",
     properties: ["openDirectory"],
@@ -72,7 +59,6 @@ async function request(local: Runtime, method: string, args: unknown[]) {
     case "choose_folder":
       return chooseFolder(local)
     case "show_folder": {
-      check(!remote, "원격 폴더는 워커 호스트에서 열 수 있습니다.")
       const selected = local.store.get("resources", String(args[0]))
       const error = await shell.openPath(directory(selected.root))
       check(!error, "폴더를 열 수 없습니다.")
@@ -100,11 +86,34 @@ async function request(local: Runtime, method: string, args: unknown[]) {
       writeFileSync(filePath, JSON.stringify(graph, null, 2), "utf8")
       return true
     }
-    case "local":
-      remote = undefined
-      return local.overview()
-    case "connect":
-      return connect(Number(args[0]), String(args[1] ?? ""))
+    case "codex_submit":
+      return subscriptions.submit(
+        String(args[0]),
+        String(args[1]),
+        String(args[2]),
+        String(args[3]),
+        args[4] as string,
+      )
+    case "codex_status":
+      return subscriptions.status(String(args[0]), String(args[1]))
+    case "subscription":
+      return subscriptions.account(String(args[0]), String(args[1]))
+    case "browsers":
+      return cloud.browsers()
+    case "new_account":
+      return cloud.add(args[0], args[1], args[2] as Browser)
+    case "account_page":
+      return cloud.page(String(args[0]), args[1] as AccountPage)
+    case "delete_account":
+      return cloud.remove(String(args[0]))
+    case "cloud_select":
+      return cloud.select(String(args[0]), args[1] as string | null, args[2] === true)
+    case "cloud_link":
+      return cloud.link(String(args[0]), String(args[1]), args[2] as string)
+    case "cloud_open":
+      return cloud.openTask(String(args[0]), String(args[1]))
+    case "cloud_prepare":
+      return cloud.prepare(String(args[0]), String(args[1]), args[2] as string)
     case "version":
       return app.getVersion()
     case "check_update": {
@@ -133,7 +142,7 @@ async function request(local: Runtime, method: string, args: unknown[]) {
       return
     }
     default:
-      return remote ? remote.call(method, args) : dispatch(local, method, args)
+      return dispatch(local, method, args)
   }
 }
 
@@ -141,6 +150,50 @@ async function openWindow() {
   app.setAppUserModelId("io.github.meaterick.agentrick")
   Menu.setApplicationMenu(null)
   runtime = new Runtime(data, Number(values.slots))
+  const platform = process.platform
+  const arch = platform === "win32" ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-musl"
+  const binary = platform === "win32" ? "codex.exe" : "codex"
+  const executable = app.isPackaged
+    ? path.join(process.resourcesPath, "codex", "bin", binary)
+    : path.join(
+        app.getAppPath(),
+        "node_modules",
+        "@openai",
+        "codex-" + platform + "-x64",
+        "vendor",
+        arch,
+        "bin",
+        binary,
+      )
+  subscriptions = new Subscriptions(
+    runtime.store,
+    runtime.data,
+    (home, signal) => connectCodex(executable, home, signal),
+    (id, url) => cloud.authorize(id, url),
+    runCodexCloud(executable),
+  )
+  runtime.engine.direct = subscriptions.direct
+  cloud = new CloudProfiles(runtime, {
+    browsers: installedBrowsers(),
+    open: openBrowser,
+    disconnect: async (id) => {
+      await subscriptions.account(id, "logout")
+    },
+    copy: (text) => clipboard.writeText(text),
+    confirmDelete: async (name) => {
+      const answer = await dialog.showMessageBox(window, {
+        type: "warning",
+        title: "계정 삭제",
+        message: name + " 계정을 이 PC의 Agentrick에서 삭제할까요?",
+        detail:
+          "이 계정으로 연 브라우저 창을 모두 닫으세요. 전용 브라우저의 로그인 정보, 방문 기록, 저장된 설정과 모든 세션의 작업 링크를 삭제합니다. 서비스의 계정과 클라우드 작업은 유지됩니다.",
+        buttons: ["취소", "이 PC에서 삭제"],
+        defaultId: 0,
+        cancelId: 0,
+      })
+      return answer.response === 1
+    },
+  })
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
   window = new BrowserWindow({
     width: 1320,
@@ -149,10 +202,10 @@ async function openWindow() {
     minHeight: 650,
     show: false,
     title: "Agentrick",
-    backgroundColor: "#fcfcfb",
+    backgroundColor: "#191a1b",
     icon: path.join(__dirname, "icon.png"),
     titleBarStyle: "hidden",
-    titleBarOverlay: { color: "#fcfcfb", symbolColor: "#444541", height: 44 },
+    titleBarOverlay: { color: "#191a1b", symbolColor: "#e9e9e3", height: 44 },
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       sandbox: true,
@@ -205,6 +258,7 @@ else {
     if (!runtime || exiting) return
     event.preventDefault()
     exiting = true
+    subscriptions?.close()
     void runtime.close().finally(() => app.quit())
   })
   app.on("window-all-closed", () => app.quit())

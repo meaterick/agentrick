@@ -1,0 +1,306 @@
+import test, { type TestContext } from "node:test"
+import assert from "node:assert/strict"
+import path from "node:path"
+import { tmpdir } from "node:os"
+import { mkdtempSync, rmSync } from "node:fs"
+import { setTimeout as sleep } from "node:timers/promises"
+import { CloudProfiles } from "../src/desktop/cloud.ts"
+import {
+  Subscriptions,
+  codexEnv,
+  connectCodex,
+  loginDestination,
+  quota,
+  readUsage,
+  type Rpc,
+} from "../src/desktop/codex.ts"
+import { Runtime, dispatch } from "../src/core/runtime.ts"
+import { active } from "../src/shared/model.ts"
+import { taskLink } from "../src/shared/cloud.ts"
+
+function setup(t: TestContext) {
+  const folder = mkdtempSync(path.join(tmpdir(), "agentrick profiles "))
+  const opened: string[][] = []
+  let clipboard = ""
+  const host = {
+    browsers: { edge: "edge" },
+    open: async (_exe: string, args: string[]) => {
+      opened.push(args)
+    },
+    copy: (value: string) => {
+      clipboard = value
+    },
+    confirmDelete: async () => true,
+  }
+  let app = new Runtime(folder)
+  const session = app.overview().selected
+  t.after(async () => {
+    await app.close()
+    rmSync(folder, { force: true, recursive: true, maxRetries: 5 })
+  })
+  async function restart() {
+    await app.close()
+    app = new Runtime(folder)
+    return { app, profiles: new CloudProfiles(app, host) }
+  }
+  return {
+    app,
+    profiles: new CloudProfiles(app, host),
+    session,
+    folder,
+    opened,
+    clipboard: () => clipboard,
+    restart,
+  }
+}
+
+test("browser identities persist independently and the app never sends the draft or an approved file to a browser", async (t) => {
+  const { app, session, profiles, opened, clipboard, restart } = setup(t)
+  const a = profiles.add("claude", "회사", "edge")
+  const b = profiles.add("claude", "개인", "edge")
+  assert.throws(() => profiles.add("claude", "회사", "edge"))
+  assert.throws(() => profiles.add("xyz", "other", "edge"))
+  await profiles.page(a.id, "login")
+  await profiles.page(b.id, "login")
+  assert.notEqual(opened[0][0], opened[1][0])
+  assert.throws(() => dispatch(app, "account_page", [b.id, "login"]))
+  assert.throws(() => dispatch(app, "cloud_prepare", [session, b.id, "hello"]))
+  profiles.select(session, a.id)
+  assert.throws(() => app.send(session, "do not run a mock in a cloud session"))
+  profiles.link(session, a.id, "https://claude.ai/code/session_1234567890?from=cli&m=0")
+  await profiles.prepare(session, a.id, "다음 요청")
+  assert.equal(clipboard(), "다음 요청")
+  assert.equal(opened[2].at(-1), "https://claude.ai/code/session_1234567890")
+  assert.ok(!JSON.stringify(opened).includes("다음 요청"))
+  assert.ok(!JSON.stringify(opened).includes("sample.txt"))
+  assert.equal(app.session(session).events[0].kind, "cloud_draft")
+  await assert.rejects(profiles.prepare(session, a.id, "password=hunter123"))
+  profiles.select(session, b.id)
+  await assert.rejects(profiles.prepare(session, a.id, "wrong account"))
+  await profiles.openTask(session, b.id)
+  assert.equal(opened.at(-1)?.at(-1), "https://claude.ai/code")
+  const restored = await restart()
+  assert.equal(restored.app.session(session).session.cloudAccount, b.id)
+  restored.profiles.select(session, a.id)
+  await restored.profiles.openTask(session, a.id)
+  assert.deepEqual(opened.at(-1), opened[2])
+  await restored.profiles.remove(a.id)
+  assert.equal(restored.app.session(session).session.cloudAccount, undefined)
+  assert.equal(restored.app.overview().accounts.length, 1)
+})
+
+test("Gemini cloud and Command Code sign-in are separated from billed execution and untrusted URLs", async (t) => {
+  const { profiles, session, opened } = setup(t)
+  const g = profiles.add("gemini", "Google", "edge")
+  const c = profiles.add("command", "Command", "edge")
+  await profiles.page(c.id, "login")
+  assert.equal(opened[0].at(-1), "https://commandcode.ai/signin")
+  assert.throws(() => profiles.select(session, c.id), /시간당/)
+  await assert.rejects(profiles.page(c.id, "url" as "login"))
+  await assert.rejects(profiles.prepare(session, c.id, "test"))
+  profiles.select(session, g.id)
+  await profiles.openTask(session, g.id)
+  assert.equal(opened[1].at(-1), "https://antigravity.google.com/")
+  for (const url of [
+    "file:///a",
+    "https://claude.ai/code/session_abcdefghijkl",
+    "https://antigravity.google.com.evil.test/x",
+    "https://user@antigravity.google.com/abcdefghijkl",
+    "https://antigravity.google.com/%2e%2e/123456789012",
+    "https://antigravity.google.com/oauth/abcdefghijkl",
+    "https://antigravity.google.com/../../path",
+  ]) {
+    assert.throws(() => profiles.link(session, g.id, url))
+  }
+  assert.equal(
+    taskLink("codex", "https://chatgpt.com/codex/tasks/task_1234567890?key=private"),
+    "https://chatgpt.com/codex/tasks/task_1234567890",
+  )
+  assert.throws(() =>
+    loginDestination({
+      authUrl: "https://auth.openai.com.example.org/",
+      loginId: "ident_123",
+      type: "chatgpt",
+    }),
+  )
+})
+
+const snapshot = () => ({
+  limitId: "codex",
+  planType: "plus",
+  credits: { balance: "0.00", hasCredits: false, unlimited: false },
+  primary: { resetsAt: Math.floor(Date.now() / 1000) + 300, usedPercent: 68 },
+  secondary: null,
+})
+test("credit guard fails closed for paid balance, unknown or stale quota, exhausted or metered accounts", () => {
+  const limits = snapshot()
+  assert.equal(quota(limits, "plus").reason, "")
+  for (const ordinaryUsageAllowed of [false, null, undefined])
+    assert.ok(readUsage({ rateLimits: limits, ordinaryUsageAllowed }, "plus").status.reason)
+  assert.ok(
+    readUsage(
+      {
+        rateLimits: limits,
+        rateLimitsByLimitId: { codex: { ...limits, credits: null } },
+        ordinaryUsageAllowed: true,
+      },
+      "plus",
+    ).status.reason,
+  )
+  for (const change of [
+    { credits: null },
+    { credits: { hasCredits: false, unlimited: false } },
+    { credits: { ...limits.credits, balance: "1.00" } },
+    { credits: { ...limits.credits, hasCredits: true } },
+    { credits: { ...limits.credits, unlimited: true } },
+    { primary: null },
+    { primary: { usedPercent: 0, resetsAt: 1 } },
+    { primary: { ...limits.primary, usedPercent: 100 } },
+    { secondary: { ...limits.primary, usedPercent: 100 } },
+    { planType: "enterprise" },
+    { spendControlReached: true },
+    { rateLimitReachedType: "rate_limit_reached" },
+  ]) {
+    assert.ok(quota({ ...limits, ...change }, "plus").reason)
+  }
+  assert.ok(quota(limits, "team").reason)
+  assert.equal(codexEnv("one").CODEX_HOME, "one")
+  assert.ok(!Object.keys(codexEnv("two")).some((k) => /TOKEN|KEY|BASE_URL/.test(k)))
+})
+
+test("managed ChatGPT login, streaming, resume, account change and cloud submission recheck quota", async (t) => {
+  const setupApp = setup(t)
+  const { app, session, profiles, folder, restart } = setupApp
+  const a = profiles.add("codex", "test", "edge")
+  const calls: string[] = []
+  const homes = new Set<string>()
+  let email = "user@example.com"
+  let balance = "0"
+  const notifications = async (method: string) =>
+    method === "account/login/completed"
+      ? { loginId: "login_123456", success: true }
+      : { threadId: "thread_123456", turn: { status: "completed" } }
+  const factory = async (home: string): Promise<Rpc> => {
+    homes.add(home)
+    let hook: Parameters<Rpc["listen"]>[0] = () => {}
+    return {
+      close: async () => {},
+      notice: notifications,
+      listen: (cb) => {
+        hook = cb
+      },
+      call: async (method, params) => {
+        calls.push(method)
+        if (method === "account/login/start")
+          return {
+            type: "chatgpt",
+            loginId: "login_123456",
+            authUrl: "https://auth.openai.com/oauth/authorize",
+          }
+        if (method === "account/read") return { account: { email, planType: "plus", type: "chatgpt" } }
+        if (method === "account/rateLimits/read") {
+          const s = snapshot()
+          s.credits.balance = balance
+          return { rateLimits: s, ordinaryUsageAllowed: true, accountId: "test-account" }
+        }
+        if (method === "thread/start" || method === "thread/resume") {
+          if (method === "thread/resume")
+            assert.equal((params as { threadId: string }).threadId, "thread_123456")
+          return { thread: { id: "thread_123456" } }
+        }
+        if (method === "turn/start") {
+          hook({
+            method: "account/rateLimits/updated",
+            params: { rateLimits: { planType: null, credits: null, primary: snapshot().primary } },
+          })
+          for (const delta of ["test ", "reply"])
+            hook({ method: "item/agentMessage/delta", params: { threadId: "thread_123456", delta } })
+          return {}
+        }
+        throw Error("unexpected request")
+      },
+    }
+  }
+  const cloud: string[][] = []
+  const connect = (rt: Runtime) => {
+    const service = new Subscriptions(
+      rt.store,
+      folder,
+      factory,
+      async (_id, url) => {
+        assert.match(url, /^https:\/\/auth\.openai\.com\//)
+      },
+      async (_home, _signal, args, value) => {
+        cloud.push(args)
+        if (args[0] === "status") return "[READY]"
+        assert.equal(value, "cloud request")
+        return "https://chatgpt.com/codex/tasks/task_12345678"
+      },
+    )
+    rt.engine.direct = service.direct
+    return service
+  }
+  async function settled(rt: Runtime, id: string, state = "complete") {
+    for (let i = 0; i < 100; i++) {
+      const job = rt.store.get("runs", id)
+      if (!active.has(job.state)) {
+        assert.equal(job.state, state)
+        return job
+      }
+      await sleep(10)
+    }
+    throw new Error("timeout")
+  }
+  const first = connect(app)
+  assert.deepEqual((await first.account(a.id, "login")).remaining, [32])
+  profiles.select(session, a.id, true)
+  await settled(app, app.send(session, "no consent"), "failed")
+  assert.ok(!calls.includes("turn/start"))
+  await first.account(a.id, "confirm")
+  await settled(app, app.send(session, "first"))
+  assert.equal(app.session(session).events.filter((e) => e.kind === "stream").length, 2)
+  const rt = (await restart()).app
+  const second = connect(rt)
+  assert.equal((await settled(rt, rt.send(session, "follow"))).steps.message.outputs.text, "test reply")
+  assert.ok(calls.includes("thread/resume"))
+  assert.equal(homes.size, 1)
+  email = "different@example.com"
+  await settled(rt, rt.send(session, "other"), "failed")
+  email = "user@example.com"
+  balance = "2"
+  await settled(rt, rt.send(session, "credits"), "failed")
+  assert.equal(calls.filter((c) => c === "turn/start").length, 2)
+  await assert.rejects(second.submit(session, a.id, "Example", "main", "cloud request"))
+  assert.equal(cloud.length, 0)
+  balance = "0"
+  await second.submit(session, a.id, "Example", "main", "cloud request")
+  assert.deepEqual(cloud[0], ["exec", "--env", "Example", "--branch", "main", "--attempts", "1", "-"])
+  assert.equal(await second.status(session, a.id), "[READY]")
+  assert.ok(!JSON.stringify(rt.session(session)).includes(email))
+  assert.equal(
+    rt.session(session).session.cloudLinks?.[a.id],
+    "https://chatgpt.com/codex/tasks/task_12345678",
+  )
+})
+
+test(
+  "bundled Codex CLI starts with an isolated empty account and needs no credentials",
+  { skip: process.arch !== "x64" || !["win32", "linux"].includes(process.platform) },
+  async (t) => {
+    const { folder } = setup(t)
+    const win = process.platform === "win32"
+    const file = path.resolve(
+      "node_modules/@openai/codex-" + process.platform + "-x64/vendor",
+      win ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-musl",
+      "bin",
+      win ? "codex.exe" : "codex",
+    )
+    const rpc = await connectCodex(file, path.join(folder, "profile"), AbortSignal.timeout(20000))
+    try {
+      const raw = (await rpc.call("account/read", { refreshToken: false })) as { account: unknown }
+      assert.equal(raw.account, null)
+    } finally {
+      await rpc.close()
+    }
+  },
+)

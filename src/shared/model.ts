@@ -1,3 +1,5 @@
+import type { CloudOperations, WebAccount } from "./cloud.ts"
+
 export type Values = Record<string, string | number | boolean>
 export type PortType = "text" | "int" | "bool"
 type Ports = Record<string, PortType>
@@ -60,6 +62,9 @@ export interface Workflow {
   node_profiles?: Record<string, Preferences>
 }
 export interface Session {
+  direct?: boolean
+  cloudAccount?: string
+  cloudLinks?: Record<string, string>
   id: string
   name: string
   resource: string
@@ -73,6 +78,7 @@ export interface Resource {
 }
 export type Folder = Resource & { root: string }
 export interface Overview {
+  accounts: WebAccount[]
   selected: string
   sessions: Session[]
   resources: Resource[]
@@ -144,11 +150,9 @@ export interface Operations {
   control: (id: string, action: Action, node?: string) => string
 }
 export type Update = { version: string; available?: string; installed: boolean }
-export interface DesktopOperations extends Operations {
+export interface DesktopOperations extends Operations, CloudOperations {
   choose_folder: () => Resource | null
   show_folder: (id: string) => void
-  connect: (port: number, secret: string) => Overview
-  local: () => Overview
   import_graph: () => Graph | null
   export_graph: (graph: Graph) => boolean
   version: () => string
