@@ -60,6 +60,38 @@ function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
     minute: "2-digit",
     hour12: false,
   })
+  if (kind === "cloud_pending")
+    return (
+      <section className="draft-line">
+        <div className="user-line">
+          <div>{text}</div>
+        </div>
+        <span>
+          Codex Cloud · {String(body.environment)} / {String(body.branch)} · 제출 시도
+        </span>
+      </section>
+    )
+  if (kind === "cloud_submitted")
+    return (
+      <section className="draft-line">
+        <span>클라우드 작업 접수 · 공식 작업 열기에서 결과와 후속 요청을 확인하세요.</span>
+        <code>{String(body.link)}</code>
+      </section>
+    )
+  if (kind === "cloud_unknown")
+    return <div className="error">접수 결과 미확인 · 다시 보내기 전에 공식 작업 목록을 확인하세요.</div>
+  if (kind === "cloud_draft")
+    return (
+      <section className="draft-line">
+        <div className="user-line">
+          <div>{text}</div>
+        </div>
+        <span>
+          {String(body.provider)} · {String(body.alias)}에 붙여 넣을 요청을 복사했습니다. 공식 창에서
+          전송하세요.
+        </span>
+      </section>
+    )
   if (kind === "user")
     return (
       <div className="user-line">

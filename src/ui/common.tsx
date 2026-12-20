@@ -105,4 +105,4 @@ export function ErrorLine({ text }: { text?: string }) {
 export function message(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
-export type Panel = "files" | "profiles" | "worker" | "updates" | "run"
+export type Panel = "files" | "profiles" | "accounts" | "task" | "submit" | "updates" | "run"

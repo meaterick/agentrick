@@ -1,0 +1,120 @@
+import { check, clean } from "./safety.ts"
+
+export const providers = {
+  claude: {
+    name: "Claude Code",
+    service: "Claude Code on the web",
+    login: "https://claude.ai/code",
+    usage: "https://claude.ai/settings/usage",
+    docs: "https://code.claude.com/docs/en/claude-code-on-the-web",
+    steps: "Claude 계정으로 로그인하고 GitHub 저장소와 Cloud 환경을 선택하세요.",
+    billing: "Settings → Usage에서 Usage credits를 끄세요. 조직 계정은 관리자 정책도 확인하세요.",
+    cloud: true,
+  },
+  codex: {
+    name: "Codex",
+    service: "Codex Cloud",
+    login: "https://chatgpt.com/codex/",
+    usage: "https://chatgpt.com/codex/settings/usage",
+    docs: "https://developers.openai.com/codex/cloud",
+    steps: "ChatGPT 계정으로 로그인하고 작업 위치에서 Cloud와 사용할 환경을 선택하세요.",
+    billing:
+      "잔여 크레딧이 있으면 한도 초과 시 자동으로 사용될 수 있습니다. 포함량만 사용 가능한지 확인하세요.",
+    cloud: true,
+  },
+  gemini: {
+    name: "Gemini",
+    service: "Antigravity Remote Agents",
+    login: "https://antigravity.google.com/",
+    usage: "https://antigravity.google/docs/plans/",
+    docs: "https://antigravity.google/docs/remote-agents/",
+    steps:
+      "Google AI Pro 또는 Ultra 계정으로 로그인하고 Remote Conversations에서 프로젝트와 Gemini 모델을 선택하세요.",
+    billing: "Antigravity 앱의 Settings → Models에서 Enable AI credit overages를 끄세요.",
+    cloud: true,
+  },
+  command: {
+    name: "Command Code",
+    service: "Command Code · DeepSeek",
+    login: "https://commandcode.ai/signin",
+    usage: "https://commandcode.ai/settings/usage",
+    docs: "https://commandcode.ai/docs/cloud",
+    steps:
+      "Command Code 계정으로 로그인해 요금제와 사용량을 확인하세요. DeepSeek는 서비스에서 선택하는 모델입니다.",
+    billing:
+      "Cloud 베타는 모델 사용량 외에 실행 시간당 $0.10를 차감합니다. 구독 한도를 넘으면 추가 크레딧도 쓸 수 있어 클라우드 실행을 차단했습니다.",
+    cloud: false,
+  },
+} as const
+
+export type Provider = keyof typeof providers
+export const browserNames = { edge: "Microsoft Edge", chrome: "Google Chrome", chromium: "Chromium" } as const
+export type Browser = keyof typeof browserNames
+export interface WebAccount {
+  id: string
+  provider: Provider
+  name: string
+  browser: Browser
+}
+export type AccountPage = "login" | "usage" | "docs"
+export interface Subscription {
+  signedIn: boolean
+  plan?: string
+  label?: string
+  remaining?: number[]
+  resets?: number[]
+  durations?: (number | null)[]
+  reason: string
+  confirmed: boolean
+}
+export interface CloudOperations {
+  subscription: (
+    id: string,
+    action: "status" | "login" | "logout" | "confirm" | "revoke" | "cancel",
+  ) => Subscription
+  codex_submit: (
+    session: string,
+    account: string,
+    environment: string,
+    branch: string,
+    prompt: string,
+  ) => void
+  codex_status: (session: string, account: string) => string
+  browsers: () => Browser[]
+  new_account: (provider: Provider, name: string, browser: Browser) => WebAccount
+  delete_account: (id: string) => boolean
+  account_page: (id: string, page: AccountPage) => void
+  cloud_select: (session: string, account: string | null, direct?: boolean) => void
+  cloud_link: (session: string, account: string, link: string) => void
+  cloud_open: (session: string, account: string) => void
+  cloud_prepare: (session: string, account: string, prompt: string) => void
+}
+
+export function isProvider(id: unknown): id is Provider {
+  return typeof id === "string" && Object.hasOwn(providers, id)
+}
+
+// Only save canonical task paths. Redirect parameters, OAuth responses and fragments
+// must never become persistent links or browser command arguments.
+export function taskLink(provider: Provider, value: string) {
+  const message = "선택한 서비스의 공식 클라우드 작업 주소를 입력하세요."
+  check(
+    isProvider(provider) && providers[provider].cloud && typeof value === "string" && value.length <= 2048,
+    message,
+  )
+  const source = value.trim()
+  check(/^https:\/\/[a-z0-9.]+\/[a-z0-9_/-]+(?:[?#].*)?$/i.test(source), message)
+  const url = new URL(source)
+  check(url.origin === new URL(providers[provider].login).origin, message)
+  const path = url.pathname.replace(/\/$/, "")
+  const valid =
+    provider === "claude"
+      ? /^\/code\/(?:session|cse)_[a-zA-Z0-9_-]{6,128}$/.test(path)
+      : provider === "codex"
+        ? /^\/(?:codex\/(?:tasks\/)?task_[a-zA-Z0-9_-]{6,128}|c\/[a-zA-Z0-9_-]{12,128})$/.test(path)
+        : provider === "gemini" &&
+          /^\/(?:(?:u\/\d+\/)?(?:[a-zA-Z0-9_-]{1,80}\/){0,5})[a-zA-Z0-9_-]{12,128}$/.test(path) &&
+          !/\/(?:auth|oauth|signin|login|logout|redirect|callback|settings)(?:\/|$)/i.test(path)
+  check(valid, message)
+  return clean(url.origin + path)
+}

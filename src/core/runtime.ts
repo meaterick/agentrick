@@ -57,20 +57,28 @@ export class Runtime implements Operations {
       throw err
     }
   }
-  private createSession() {
-    const session = {
+  private createSession(previous?: Session) {
+    const session: Session = {
       id: uid(),
       name: "새 세션",
       resource: "demo",
       files: ["sample.txt"],
       profiles: structuredClone(defaults),
     }
+    // Reuse the visible provider, never a previous thread or cloud task.
+    if (!this.remote && previous?.cloudAccount) {
+      session.cloudAccount = previous.cloudAccount
+      if (previous.direct) session.direct = true
+    }
     this.store.put("sessions", session)
     this.store.put("settings", { id: "desktop", session: session.id })
     return session
   }
   new_session() {
-    return this.store.transaction(() => this.createSession())
+    return this.store.transaction(() => {
+      const previous = this.store.get("settings", "desktop").session
+      return this.createSession(this.store.get("sessions", previous))
+    })
   }
   select_session(id: string) {
     const session = this.store.get("sessions", id)
@@ -81,6 +89,7 @@ export class Runtime implements Operations {
     return {
       selected: this.store.get("settings", "desktop").session,
       sessions: this.store.list("sessions"),
+      accounts: this.remote ? [] : this.store.list("accounts"),
       catalog,
       remote: this.remote,
       workflows: this.store.list("workflows").map(({ id, graph }) => ({ id, name: graph.name })),
@@ -188,9 +197,28 @@ export class Runtime implements Operations {
     )
     const prompt = clean(redact(request.trim()))
     const session = this.store.get("sessions", id)
+    check(
+      !session.cloudAccount || (session.direct && !this.remote && this.engine.direct),
+      "공식 클라우드 요청은 웹에서 전송하세요.",
+    )
     const resource = this.store.get("resources", session.resource)
     const job = this.job(session, "chat", prompt.slice(0, 60), ["message"], { session: resource })
     job.prompt = prompt
+    if (session.direct) {
+      check(
+        session.cloudAccount && this.store.get("accounts", session.cloudAccount).provider === "codex",
+        "Codex 계정을 확인하세요.",
+      )
+      job.subscription = session.cloudAccount
+      job.profiles = { ...defaults, order: ["codex"] }
+      job.files = []
+      const previous = this.store
+        .runs(id)
+        .find((r) => r.subscription === session.cloudAccount && r.steps.message.cursor.thread)
+      const cursor = job.steps.message.cursor
+      cursor.thread = previous?.steps.message.cursor.thread
+      cursor.identity = previous?.steps.message.cursor.identity
+    }
     job.previous = this.store.history(id, "user").map((event) => String(event.text))
     // Keep the working fallback for follow-ups, but take a fresh snapshot on each turn.
     const last = this.store.lastChat(id)
@@ -210,6 +238,7 @@ export class Runtime implements Operations {
   }
   start_workflow(sessionId: string, id: string, values: Values) {
     const session = this.store.get("sessions", sessionId)
+    check(!session.cloudAccount, "워크플로를 실행하려면 로컬 PC로 전환하세요.")
     const { graph, links, revision, node_profiles } = this.workflow(id)
     const { byId } = validate(graph)
     const resources = this.resolve(graph, links, true)

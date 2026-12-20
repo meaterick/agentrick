@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react"
-import { ArrowDown, ArrowUp, Check, Cloud, FolderPlus, Monitor, RefreshCw, Trash2 } from "lucide-react"
+import { ArrowDown, ArrowUp, FolderPlus, RefreshCw, Trash2 } from "lucide-react"
 import type { Overview, Preferences, Session, Update, Values, Workflow } from "../shared/model.ts"
 import { catalog } from "../shared/profiles.ts"
 import { call, ErrorLine, IconButton, message, Modal, type Panel } from "./common.tsx"
@@ -92,7 +92,9 @@ export function ProfileOrder({
 const titles: Record<Panel, string> = {
   profiles: "실행 프로필",
   files: "작업 폴더와 파일",
-  worker: "실행 환경",
+  accounts: "계정 및 클라우드",
+  task: "클라우드 작업 링크",
+  submit: "Codex Cloud",
   updates: "앱 업데이트",
   run: "워크플로 실행",
 }
@@ -101,11 +103,10 @@ interface SettingsProps {
   overview: Overview
   session: Session
   version: string
-  dirty: boolean
   workflow?: Workflow
   close: () => void
   refresh: () => Promise<void>
-  switchHost: (info: Overview) => void
+  accounts: () => void
   started: (id: string) => void
 }
 export function Settings({
@@ -113,18 +114,15 @@ export function Settings({
   overview,
   session,
   version,
-  dirty,
   workflow,
   close,
   refresh,
-  switchHost,
   started,
+  accounts,
 }: SettingsProps) {
   const [prefs, setPrefs] = useState(session.profiles)
   const [files, setFiles] = useState(session.files.join("\n"))
   const [resource, setResource] = useState(session.resource)
-  const [port, setPort] = useState(8765)
-  const [token, setToken] = useState("")
   const [update, setUpdate] = useState<Update>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
@@ -212,6 +210,9 @@ export function Settings({
         </>
       ) : (
         <>
+          <button className="secondary" onClick={accounts}>
+            계정 및 클라우드 열기
+          </button>
           <ProfileOrder settings={prefs} onChange={setPrefs} />
           <details>
             <summary>구독 CLI 연결 상태</summary>
@@ -240,58 +241,6 @@ export function Settings({
       await refresh()
       close()
     })
-  } else if (panel === "worker") {
-    body = (
-      <>
-        <div className="environment">
-          <Monitor size={18} />
-          로컬 PC{!overview.remote && <Check size={16} />}
-        </div>
-        <div className="environment">
-          <Cloud size={18} />
-          클라우드 워커{overview.remote && <Check size={16} />}
-        </div>
-        <p>
-          SSH 터널을 연 뒤 워커에 연결하세요. 워커로 보낸 작업은 PC를 꺼도 원격 호스트에서 계속 실행됩니다.
-        </p>
-        <label>
-          로컬 포트
-          <input
-            type="number"
-            min={1}
-            max={65535}
-            value={port}
-            onChange={(event) => setPort(Number(event.target.value))}
-          />
-        </label>
-        <label>
-          워커 토큰
-          <input
-            type="password"
-            autoComplete="off"
-            placeholder="비워 두면 저장된 토큰 사용"
-            value={token}
-            onChange={(event) => setToken(event.target.value)}
-          />
-        </label>
-      </>
-    )
-    const switchTo = async (local: boolean) => {
-      if (dirty && !confirm("환경을 전환하면 저장하지 않은 워크플로 편집 내용이 사라집니다. 전환할까요?"))
-        return
-      switchHost(local ? await call("local") : await call("connect", port, token))
-      close()
-    }
-    action = (
-      <>
-        {overview.remote && (
-          <button className="secondary" disabled={busy} onClick={() => perform(() => switchTo(true))}>
-            로컬로 전환
-          </button>
-        )}
-        {submit("워커 연결", () => switchTo(false))}
-      </>
-    )
   } else if (panel === "updates") {
     body = (
       <>

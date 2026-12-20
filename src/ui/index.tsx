@@ -11,7 +11,13 @@ import {
   GitBranch,
   History,
   MessageSquare,
-  Monitor,
+  ExternalLink,
+  Link2,
+  Copy,
+  Terminal,
+  ArrowRight,
+  Sun,
+  Moon,
   PanelLeft,
   Plus,
   RefreshCw,
@@ -33,12 +39,15 @@ import {
 } from "../shared/model.ts"
 import { catalog } from "../shared/profiles.ts"
 import { call, IconButton, message, type Panel } from "./common.tsx"
+import { Accounts, TaskLink, ServiceMark, SubmitCloud } from "./cloud.tsx"
+import { providers } from "../shared/cloud.ts"
 import { Settings } from "./settings.tsx"
 import { ConversationLog, RunHistory } from "./conversation.tsx"
 import { Editor } from "./editor.tsx"
 import "@fontsource-variable/pretendard"
 import "@xyflow/react/dist/style.css"
 import "./styles.css"
+import "./session.css"
 
 function App() {
   const [overview, setOverview] = useState<Overview>()
@@ -46,7 +55,10 @@ function App() {
   const [panel, setPanel] = useState<Panel>()
   const [version, setVersion] = useState("")
   const [editor, setEditor] = useState(false)
-  const [editorKey, setEditorKey] = useState(0)
+  const [dark, setDark] = useState(() => localStorage.getItem("terminal-theme") !== "light")
+  const [help, setHelp] = useState(false)
+  const [commandIndex, setCommandIndex] = useState(0)
+  const [cloudStatus, setCloudStatus] = useState("")
   const [dirty, setDirty] = useState(false)
   const [flow, setFlow] = useState<SavedWorkflow>()
   const [expanded, setExpanded] = useState(true)
@@ -54,7 +66,6 @@ function App() {
   const [runId, setRunId] = useState<string>()
   const [query, setQuery] = useState("")
   const [error, setError] = useState("")
-  const [disconnected, setDisconnected] = useState(false)
   const [sending, setSending] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const search = useRef<HTMLInputElement>(null)
@@ -62,6 +73,9 @@ function App() {
   const [revision, setRevision] = useState(0)
   const sessionId = overview?.selected
   const session = overview?.sessions.find((s) => s.id === sessionId)
+  const account = overview?.accounts.find((a) => a.id === session?.cloudAccount)
+  const web = account && !session?.direct
+  const link = account && session?.cloudLinks?.[account.id]
   const resource = overview?.resources.find((item) => item.id === session?.resource)
   const loaded = conversation?.session.id === sessionId && conversation !== undefined
   const runs = loaded ? conversation.runs : []
@@ -72,6 +86,7 @@ function App() {
   const busy = !!running || sending
   const text = sessionId ? (drafts[sessionId] ?? "") : ""
   const cursor = useRef(0)
+  const recall = useRef(0)
   const refresh = useCallback(async () => {
     const next = await call("overview")
     setOverview(next)
@@ -96,20 +111,22 @@ function App() {
   useEffect(() => {
     if (!sessionId) return
     cursor.current = 0
+    recall.current = 0
     setConversation(undefined)
     setRunId(undefined)
     prompt.current?.focus()
-  }, [sessionId, editorKey])
+    setHelp(false)
+  }, [sessionId])
+  useEffect(() => setCloudStatus(""), [sessionId, account?.id, link])
   useEffect(() => {
     if (!sessionId) return
     let stopped = false
     let timer: number
     const poll = async () => {
-      let wait = overview?.remote ? 1300 : 3500
+      let wait = 3500
       try {
         const next = await call("session", sessionId, cursor.current)
         if (stopped) return
-        setDisconnected(false)
         if (next.events.length) cursor.current = next.events.at(-1)!.seq
         setConversation((old) => ({
           ...next,
@@ -117,10 +134,9 @@ function App() {
         }))
         if (next.events.length === 500) wait = 5
         else if (next.runs.some((r) => active.has(r.state))) wait = 85
-        else if (!overview?.remote) return
+        else return
       } catch (e) {
         if (!stopped) {
-          setDisconnected(true)
           setError(message(e))
         }
       }
@@ -131,7 +147,7 @@ function App() {
       stopped = true
       window.clearTimeout(timer)
     }
-  }, [sessionId, overview?.remote, revision, editorKey])
+  }, [sessionId, revision])
 
   function showSession(id: string) {
     setEditor(false)
@@ -170,7 +186,9 @@ function App() {
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
   }, [newSession])
-  function updateText(value: string) {
+  function updateText(value: string, historyPosition = 0) {
+    recall.current = historyPosition
+    setCommandIndex(0)
     if (sessionId) setDrafts((old) => ({ ...old, [sessionId]: value }))
   }
   function started(id: string) {
@@ -179,20 +197,96 @@ function App() {
     setRevision((v) => v + 1)
     void attempt(refresh)
   }
+  const commands: Record<string, [string, () => void]> = {
+    "/login": ["계정 연결", () => setPanel("accounts")],
+    "/model": ["실행 프로필 선택", () => setPanel(account ? "accounts" : "profiles")],
+    "/usage": ["사용량과 구독 정보", () => setPanel("accounts")],
+    "/new": ["새 세션", () => void newSession()],
+    "/clear": ["새 세션에서 시작", () => void newSession()],
+    "/resume": [
+      "저장된 세션 찾기",
+      () => {
+        setExpanded(true)
+        requestAnimationFrame(() => search.current?.focus())
+      },
+    ],
+    "/help": ["사용 가능한 명령어", () => setHelp(true)],
+    "/workflow": ["로컬 워크플로 편집기", () => setEditor(true)],
+  }
+  const options =
+    help || /^\/[a-z]*$/.test(text) ? Object.keys(commands).filter((cmd) => help || cmd.startsWith(text)) : []
+  function executeCommand(value: string) {
+    updateText("")
+    setHelp(false)
+    prompt.current?.focus()
+    commands[value][1]()
+  }
   function send() {
     if (!text.trim() || !sessionId || busy || !loaded || confirmWrite) return
+    if (Object.hasOwn(commands, text.trim())) {
+      executeCommand(text.trim())
+      return
+    }
     setSending(true)
+    setHelp(false)
     void attempt(async () => {
       try {
-        const id = await call("send", sessionId, text)
-        updateText("")
-        started(id)
+        if (web) {
+          await call("cloud_prepare", sessionId, account.id, text)
+          updateText("")
+          await refresh()
+        } else {
+          const id = await call("send", sessionId, text)
+          updateText("")
+          started(id)
+        }
       } finally {
         setSending(false)
       }
     })
   }
   function onInput(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+    if (options.length && !event.shiftKey) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault()
+        const index = (commandIndex + options.length + (event.key === "ArrowDown" ? 1 : -1)) % options.length
+        setCommandIndex(index)
+        document.querySelectorAll(".slash-list button")[index]?.scrollIntoView({ block: "nearest" })
+        return
+      }
+      if (event.key === "Tab" || event.key === "Enter") {
+        event.preventDefault()
+        const cmd = options[commandIndex] ?? options[0]
+        if (event.key === "Tab") {
+          setHelp(false)
+          updateText(cmd)
+        } else executeCommand(cmd)
+        return
+      }
+    }
+    if (
+      (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      (!text || recall.current > 0)
+    ) {
+      const history = events.filter(
+        (e) => e.kind === "user" || e.kind === "cloud_draft" || e.kind === "cloud_pending",
+      )
+      const index = Math.max(0, Math.min(history.length, recall.current + (event.key === "ArrowUp" ? 1 : -1)))
+      event.preventDefault()
+      updateText(index ? String(history.at(-index)!.body.text) : "", index)
+      return
+    }
+    if (event.key === "Escape") {
+      if (running) control(running.id, "cancel")
+      else {
+        setHelp(false)
+        if (text.startsWith("/")) updateText("")
+      }
+      return
+    }
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
       event.preventDefault()
       send()
@@ -233,6 +327,7 @@ function App() {
   const sessionName = session.name === "New session" ? "새 세션" : session.name
   const folderName = resource?.id === "demo" ? "예제 프로젝트" : resource?.name
   const model = catalog[session.profiles.order[0]]?.name ?? session.profiles.order[0]
+  const accountById = new Map(overview.accounts.map((item) => [item.id, item]))
   const filtered = overview.sessions.filter((s) => s.name.toLowerCase().includes(query.toLowerCase()))
   const selectExample = async () => {
     const nextProfile = { ...session.profiles, order: ["mock-a", "mock-shared", "mock-b"] }
@@ -244,7 +339,14 @@ function App() {
   }
 
   return (
-    <div className={expanded ? "app" : "app compact"}>
+    <div
+      className={
+        "app" +
+        (expanded ? "" : " compact") +
+        (editor ? "" : " terminal-view") +
+        (dark && !editor ? " night" : "")
+      }
+    >
       <div className="titlebar">
         <div className="brand">
           <img src="./icon.png" alt="" />
@@ -273,7 +375,21 @@ function App() {
               실행 기록
             </button>
           )}
-          <IconButton icon={Settings2} title="실행 프로필" click={() => setPanel("profiles")} />
+          {!editor && (
+            <IconButton
+              icon={dark ? Sun : Moon}
+              title="화면 테마 바꾸기"
+              click={() => {
+                localStorage.setItem("terminal-theme", dark ? "light" : "dark")
+                setDark(!dark)
+              }}
+            />
+          )}
+          <IconButton
+            icon={Settings2}
+            title="실행 프로필"
+            click={() => setPanel(account ? "accounts" : "profiles")}
+          />
         </div>
       </div>
       {expanded && (
@@ -284,6 +400,11 @@ function App() {
           <button className={"side-link" + (editor ? " chosen" : "")} onClick={() => setEditor(true)}>
             <Workflow />
             워크플로
+            <ChevronRight />
+          </button>
+          <button className="provider-button" onClick={() => setPanel("accounts")}>
+            <Cloud />
+            계정 및 클라우드
             <ChevronRight />
           </button>
           <div className="side-separator" />
@@ -309,7 +430,11 @@ function App() {
                 className={!editor && item.id === sessionId ? "chosen" : ""}
                 onClick={() => showSession(item.id)}
               >
-                <MessageSquare />
+                {item.cloudAccount && accountById.has(item.cloudAccount) ? (
+                  <ServiceMark provider={accountById.get(item.cloudAccount)!.provider} />
+                ) : (
+                  <MessageSquare />
+                )}
                 <span>{item.name === "New session" ? "새 세션" : item.name}</span>
                 {item.id === sessionId && busy && <i className="pulse" />}
               </button>
@@ -317,10 +442,10 @@ function App() {
             {!filtered.length && <p>일치하는 세션이 없습니다.</p>}
           </nav>
           <div className="side-footer">
-            <button onClick={() => setPanel("worker")}>
-              {overview.remote ? <Cloud /> : <Monitor />}
-              <span>{overview.remote ? "클라우드 워커" : "로컬 PC"}</span>
-              <i className={disconnected ? "offline" : ""} />
+            <button onClick={() => setPanel("accounts")}>
+              {account ? <ServiceMark provider={account.provider} /> : <Terminal />}
+              <span>{account ? account.name : "로컬 PC"}</span>
+              <small>{web ? "공식 웹" : session.direct ? "Codex" : "오프라인"}</small>
             </button>
             <button onClick={() => setPanel("updates")}>
               <RefreshCw />
@@ -338,10 +463,28 @@ function App() {
             <div className={empty ? "welcome" : "composer-zone"}>
               {empty && (
                 <div className="greeting">
-                  <div className="emblem">
-                    <img src="./icon.png" alt="" />
+                  <div className="terminal-mark" aria-hidden="true">
+                    ❯<span>_</span>
                   </div>
-                  <h1>어떤 작업을 시작할까요?</h1>
+                  <div>
+                    <h1>
+                      Agentrick <small>v{version}</small>
+                    </h1>
+                    <p>
+                      {account
+                        ? (session.direct ? "Codex" : providers[account.provider].service) +
+                          " · " +
+                          account.name
+                        : "로컬 PC · " + model}{" "}
+                    </p>
+                    <p>
+                      {web
+                        ? "공식 클라우드 환경에서 작업합니다."
+                        : session.direct
+                          ? "구독 한도를 확인한 후 대화를 시작합니다."
+                          : folderName + "  /  " + session.files.join(", ")}
+                    </p>
+                  </div>
                 </div>
               )}
               {confirmWrite && (
@@ -356,36 +499,117 @@ function App() {
                   <b>재개</b>
                 </button>
               )}
+              {!!options.length && (
+                <div className="slash-list">
+                  {options.map((cmd, i) => (
+                    <button key={cmd} aria-current={commandIndex === i} onClick={() => executeCommand(cmd)}>
+                      <b>{cmd}</b>
+                      {commands[cmd][0]}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {web && (
+                <div className="web-guide">
+                  <strong>
+                    {providers[account.provider].name} · {account.name}
+                  </strong>
+                  <span>복사한 요청은 공식 창에 붙여 넣은 뒤 직접 전송하세요.</span>
+                  {link?.includes("/codex/tasks/task_") && (
+                    <button
+                      className="secondary"
+                      onClick={() =>
+                        attempt(async () =>
+                          setCloudStatus(await call("codex_status", session.id, account.id)),
+                        )
+                      }
+                    >
+                      작업 상태 확인
+                    </button>
+                  )}
+                  {cloudStatus && <pre>{cloudStatus}</pre>}
+                </div>
+              )}
               <div className="composer">
+                <span className="terminal-caret" aria-hidden="true">
+                  ❯
+                </span>
                 <textarea
                   ref={prompt}
-                  rows={empty ? 3 : 2}
+                  rows={2}
                   aria-label="프롬프트"
                   maxLength={16000}
                   value={text}
-                  placeholder={empty ? "작업을 요청하거나 질문을 입력하세요…" : "이어서 작업을 요청하세요…"}
-                  onChange={(e) => updateText(e.target.value)}
+                  placeholder={
+                    web
+                      ? "공식 서비스에서 보낼 요청을 입력하세요…"
+                      : session.direct
+                        ? "Codex에 요청하세요. 선택한 계정의 구독 한도를 사용합니다."
+                        : empty
+                          ? "작업을 입력하거나 / 를 눌러 명령어를 확인하세요"
+                          : "이어서 작업을 요청하세요…"
+                  }
+                  onChange={(e) => {
+                    setHelp(false)
+                    updateText(e.target.value)
+                  }}
                   onKeyDown={onInput}
                 />
                 <div className="composer-tools">
-                  <button title="작업 폴더와 파일" onClick={() => setPanel("files")}>
-                    <Folder />
-                    {folderName}
-                    <ChevronDown />
-                  </button>
-                  <span className="divider" />
-                  <button title="프로필 선택" onClick={() => setPanel("profiles")}>
-                    <Layers />
-                    {model}
-                    <ChevronDown />
-                  </button>
-                  <div className="spacer" />
-                  <IconButton
-                    icon={GitBranch}
-                    title="워크플로 실행"
-                    disabled={busy || !!confirmWrite}
-                    click={() => runWorkflow()}
-                  />
+                  {account ? (
+                    <>
+                      <button className="account-choice" onClick={() => setPanel("accounts")}>
+                        <ServiceMark provider={account.provider} />
+                        {providers[account.provider].name} · {account.name}
+                        <ChevronDown />
+                      </button>
+                      {session.direct && (
+                        <button
+                          disabled={busy || !text.trim()}
+                          onClick={() => setPanel("submit")}
+                          title="입력한 요청으로 Codex Cloud에서 새 작업 시작"
+                        >
+                          <Cloud />
+                          클라우드 실행
+                        </button>
+                      )}
+                      {web && (
+                        <>
+                          <button title="클라우드 작업 링크" onClick={() => setPanel("task")}>
+                            <Link2 />
+                            {link ? "작업 연결됨" : "작업 링크 연결"}
+                          </button>
+                          <IconButton
+                            icon={ExternalLink}
+                            title="공식 작업 열기"
+                            click={() => attempt(() => call("cloud_open", session.id, account.id))}
+                          />
+                        </>
+                      )}
+                      <span className="spacer" />
+                    </>
+                  ) : (
+                    <>
+                      <button title="작업 폴더와 파일" onClick={() => setPanel("files")}>
+                        <Folder />
+                        {folderName}
+                        <ChevronDown />
+                      </button>
+                      <span className="divider" />
+                      <button title="프로필 선택" onClick={() => setPanel("profiles")}>
+                        <Layers />
+                        {model}
+                        <ChevronDown />
+                      </button>
+                      <div className="spacer" />
+                      <IconButton
+                        icon={GitBranch}
+                        title="워크플로 실행"
+                        disabled={busy || !!confirmWrite}
+                        click={() => runWorkflow()}
+                      />
+                    </>
+                  )}
                   {running ? (
                     <button
                       className="submit stop"
@@ -393,6 +617,16 @@ function App() {
                       onClick={() => control(running.id, "cancel")}
                     >
                       <Square fill="currentColor" />
+                    </button>
+                  ) : web ? (
+                    <button
+                      className="copy-open"
+                      title="요청만 클립보드에 복사하고 공식 창 열기"
+                      disabled={busy || !text.trim() || !loaded || !!confirmWrite}
+                      onClick={send}
+                    >
+                      <Copy />
+                      복사하고 열기
                     </button>
                   ) : (
                     <button
@@ -407,8 +641,12 @@ function App() {
                   )}
                 </div>
               </div>
-              {empty && (
+              {empty && !account && (
                 <div className="quick">
+                  <button onClick={() => setPanel("accounts")}>
+                    <Cloud />
+                    계정 연결
+                  </button>
                   <button
                     onClick={() => {
                       updateText("현재 작업 파일의 내용을 읽어 줘.")
@@ -430,18 +668,42 @@ function App() {
               )}
             </div>
             <footer className="context">
-              <button onClick={() => setPanel("files")}>
-                <Plus />
-                작업 파일 {session.files.length}개
-              </button>
-              {!overview.remote && (
-                <button onClick={() => attempt(() => call("show_folder", session.resource))}>
-                  <FolderOpen />
-                  폴더 열기
+              {account ? (
+                <button
+                  onClick={() =>
+                    attempt(async () => {
+                      await call("cloud_select", session.id, null)
+                      await refresh()
+                    })
+                  }
+                >
+                  <ArrowRight />
+                  로컬 PC로 전환
                 </button>
+              ) : (
+                <>
+                  <button onClick={() => setPanel("files")}>
+                    <Plus />
+                    작업 파일 {session.files.length}개
+                  </button>
+                  <button onClick={() => attempt(() => call("show_folder", session.resource))}>
+                    <FolderOpen />
+                    폴더 열기
+                  </button>
+                </>
               )}
               <span className="spacer" />
-              <span>Enter 전송 · Shift + Enter 줄바꿈</span>
+              <button
+                onClick={() => {
+                  setHelp(!help)
+                  prompt.current?.focus()
+                }}
+              >
+                / 명령어
+              </button>
+              <span>
+                {busy ? "Esc 중지" : web ? "Enter 복사 및 열기" : "Enter 전송 · Shift + Enter 줄바꿈"}
+              </span>
             </footer>
           </div>
           {history && (
@@ -457,7 +719,6 @@ function App() {
         {(editor || dirty) && (
           <div className="editor-page" hidden={!editor}>
             <Editor
-              key={editorKey}
               overview={overview}
               dirty={dirty}
               setDirty={setDirty}
@@ -469,26 +730,46 @@ function App() {
           </div>
         )}
       </main>
-      {panel && (
-        <Settings
-          panel={panel}
-          overview={overview}
+      {panel === "accounts" ? (
+        <Accounts
+          accounts={overview.accounts}
           session={session}
-          version={version}
-          workflow={flow}
+          busy={busy || !!confirmWrite}
           close={() => setPanel(undefined)}
           refresh={refresh}
-          started={started}
-          dirty={dirty}
-          switchHost={(next) => {
-            setEditorKey((n) => n + 1)
-            setOverview(next)
-            setEditor(false)
-            setDirty(false)
-            setHistory(false)
-            setError("")
-          }}
         />
+      ) : panel === "submit" ? (
+        account && (
+          <SubmitCloud
+            session={session}
+            account={account}
+            prompt={text}
+            close={() => setPanel(undefined)}
+            done={async () => {
+              setPanel(undefined)
+              updateText("")
+              await refresh()
+            }}
+          />
+        )
+      ) : panel === "task" ? (
+        account && (
+          <TaskLink session={session} account={account} close={() => setPanel(undefined)} refresh={refresh} />
+        )
+      ) : (
+        panel && (
+          <Settings
+            panel={panel}
+            overview={overview}
+            session={session}
+            version={version}
+            workflow={flow}
+            close={() => setPanel(undefined)}
+            accounts={() => setPanel("accounts")}
+            refresh={refresh}
+            started={started}
+          />
+        )
       )}
       {error && (
         <div role="alert" className="toast">

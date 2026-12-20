@@ -1,0 +1,545 @@
+import { execFile, spawn } from "node:child_process"
+import { createHash } from "node:crypto"
+import { existsSync, mkdirSync, writeFileSync } from "node:fs"
+import path from "node:path"
+import { createInterface } from "node:readline"
+import { z } from "zod"
+import { directory } from "../core/files.ts"
+import type { Engine } from "../core/engine.ts"
+import { Stop } from "../core/agents.ts"
+import { uid, type Store } from "../core/store.ts"
+import { taskLink, type Subscription } from "../shared/cloud.ts"
+import { check, clean, redact } from "../shared/safety.ts"
+
+type Notice = { method: string; params: Record<string, unknown> }
+export interface Rpc {
+  call(method: string, params?: unknown): Promise<unknown>
+  notice(method: string): Promise<Notice["params"]>
+  listen(cb: (notice: Notice) => void): void
+  close(): Promise<void>
+}
+
+// An account gets its own CODEX_HOME and OS keyring entry. Never forward model
+// credentials, custom endpoints or login variables from the launching process.
+export function codexEnv(home: string) {
+  const env: NodeJS.ProcessEnv = { CODEX_HOME: home }
+  for (const key of [
+    "SYSTEMROOT",
+    "WINDIR",
+    "PATH",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "LANG",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+  ]) {
+    if (process.env[key]) env[key] = process.env[key]
+  }
+  return env
+}
+
+export async function connectCodex(executable: string, home: string, signal: AbortSignal): Promise<Rpc> {
+  signal.throwIfAborted()
+  const cwd = path.join(home, "chat")
+  mkdirSync(cwd, { recursive: true, mode: 0o700 })
+  const workingDirectory = directory(cwd)
+  const config = path.join(home, "config.toml")
+  if (!existsSync(config))
+    writeFileSync(config, 'forced_login_method="chatgpt"\ncli_auth_credentials_store="keyring"\n', {
+      flag: "wx",
+      mode: 0o600,
+    })
+  const settings = [
+    'forced_login_method="chatgpt"',
+    'cli_auth_credentials_store="keyring"',
+    'model_provider="openai"',
+    'web_search="disabled"',
+    'sandbox_mode="read-only"',
+    'approval_policy="never"',
+    ...[
+      "apps",
+      "image_generation",
+      "shell_tool",
+      "unified_exec",
+      "multi_agent",
+      "code_mode",
+      "memories",
+      "shell_snapshot",
+    ].map((k) => "features." + k + "=false"),
+  ]
+  const child = spawn(
+    executable,
+    ["app-server", "--listen", "stdio://", ...settings.flatMap((s) => ["-c", s])],
+    {
+      env: codexEnv(home),
+      cwd: workingDirectory,
+      shell: false,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "ignore"],
+    },
+  )
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()))
+  const pending = new Map<
+    number | string,
+    { resolve: (value: unknown) => void; reject: (reason: Error) => void }
+  >()
+  let stopped: Error | undefined
+  let seq = 0
+  let listener: (n: Notice) => void = () => {}
+  const stop = (cause: Error) => {
+    if (stopped) return
+    stopped = cause
+    for (const waiter of pending.values()) waiter.reject(cause)
+    pending.clear()
+    child.stdin.destroy()
+    if (child.exitCode === null) child.kill()
+  }
+  const abort = () => stop(signal.reason)
+  signal.addEventListener("abort", abort, { once: true })
+  const failure = () => stop(new Error("Codex 연결이 종료되었습니다. 설치와 OS 보안 저장소를 확인하세요."))
+  child.on("error", failure)
+  child.on("close", failure)
+  child.stdin.on("error", failure)
+  const send = (data: unknown) => child.stdin.write(JSON.stringify(data) + "\n")
+  const lines = createInterface({ input: child.stdout })
+  lines.on("line", (line) => {
+    if (stopped) return
+    try {
+      const msg = JSON.parse(line)
+      if (msg.method && msg.id != null) {
+        // This client only supports chat. Never grant tool or file approvals.
+        send({ id: msg.id, error: { code: -32601, message: "Operation not supported" } })
+        return
+      }
+      const key = msg.id ?? msg.method
+      const waiter = pending.get(key)
+      if (waiter) {
+        pending.delete(key)
+        if (msg.error)
+          waiter.reject(new Error("Codex가 요청을 거절했습니다. 로그인, 구독 상태와 사용 한도를 확인하세요."))
+        else waiter.resolve(msg.method ? msg.params : msg.result)
+      }
+      if (msg.method) listener(msg)
+    } catch {
+      stop(new Error("Codex 응답 형식이 올바르지 않습니다."))
+    }
+  })
+  const wait = (id: string | number) =>
+    new Promise<unknown>((resolve, reject) => {
+      if (stopped) return reject(stopped)
+      pending.set(id, { resolve, reject })
+    })
+  const rpc: Rpc = {
+    async call(method, params = {}) {
+      const id = ++seq
+      if (stopped) throw stopped
+      const result = wait(id)
+      send({ id, method, params })
+      return result
+    },
+    notice: (method) => wait(method) as Promise<Notice["params"]>,
+    listen: (cb) => {
+      listener = cb
+    },
+    async close() {
+      signal.removeEventListener("abort", abort)
+      stop(new Error("Codex 연결 종료"))
+      await closed
+    },
+  }
+  try {
+    await rpc.call("initialize", {
+      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.1.0" },
+      capabilities: { experimentalApi: false },
+    })
+    send({ method: "initialized", params: {} })
+    return rpc
+  } catch (err) {
+    await rpc.close()
+    throw err
+  }
+}
+
+const windowSchema = z.object({
+  usedPercent: z.int().min(0).max(100),
+  resetsAt: z.int().positive(),
+  windowDurationMins: z.int().positive().nullish(),
+})
+const limitsSchema = z.object({
+  limitId: z.literal("codex"),
+  planType: z.enum(["plus", "pro"]),
+  credits: z.object({
+    hasCredits: z.literal(false),
+    unlimited: z.literal(false),
+    balance: z.string().regex(/^0(?:\.0+)?$/),
+  }),
+  primary: windowSchema.nullish(),
+  secondary: windowSchema.nullish(),
+  rateLimitReachedType: z.null().optional(),
+  spendControlReached: z.literal(false).nullish(),
+})
+export function quota(raw: unknown, plan: string) {
+  const limits = limitsSchema.safeParse(raw)
+  if (!limits.success || limits.data.planType !== plan)
+    return { reason: "Plus·Pro 개인 구독과 추가 크레딧 잔액 0을 확인할 수 없어 전송을 차단했습니다." }
+  const windows = [limits.data.primary, limits.data.secondary].filter((w) => w != null)
+  if (!windows.length || windows.some((w) => w.resetsAt <= Date.now() / 1000))
+    return { reason: "구독 한도 갱신 정보가 없습니다. 다시 확인하세요." }
+  const remaining = windows.map((w) => 100 - w.usedPercent)
+  return {
+    remaining,
+    resets: windows.map((w) => w.resetsAt),
+    durations: windows.map((w) => w.windowDurationMins ?? null),
+    reason: remaining.includes(0) ? "구독 한도 소진 · 갱신 후 다시 시도하세요." : "",
+  }
+}
+
+const usageSchema = z.object({
+  accountId: z.string().nullish(),
+  ordinaryUsageAllowed: z.boolean().nullish(),
+  rateLimits: z.record(z.string(), z.unknown()),
+  rateLimitsByLimitId: z.object({ codex: z.record(z.string(), z.unknown()).optional() }).nullish(),
+})
+
+// A rolling notification may omit plan and credits. It may revoke an existing
+// permission but only a fresh, explicit ordinaryUsageAllowed can grant it.
+export function readUsage(raw: unknown, plan: string) {
+  const limits = usageSchema.parse(raw)
+  const snapshot = limits.rateLimitsByLimitId?.codex ?? limits.rateLimits
+  const status = quota(snapshot, plan)
+  if (!status.reason && limits.ordinaryUsageAllowed !== true)
+    status.reason = "서버가 구독 포함량 사용을 허용했는지 확인할 수 없어 전송을 차단했습니다."
+  return { snapshot, status, accountId: limits.accountId ?? "" }
+}
+const accountSchema = z.object({
+  account: z
+    .object({ type: z.literal("chatgpt"), planType: z.string(), email: z.string().min(3) })
+    .nullable(),
+})
+const id = z.string().regex(/^[a-zA-Z0-9_-]{6,120}$/)
+export function loginDestination(input: unknown) {
+  const { authUrl, loginId } = z
+    .object({ type: z.literal("chatgpt"), authUrl: z.string(), loginId: id })
+    .parse(input)
+  const url = new URL(authUrl)
+  check(
+    ["https://auth.openai.com", "https://chatgpt.com"].includes(url.origin) && !url.username && !url.password,
+    "공식 로그인 주소가 아닙니다.",
+  )
+  return { authUrl: url.href, loginId }
+}
+type CloudCli = (home: string, signal: AbortSignal, args: string[], prompt?: string) => Promise<string>
+export function runCodexCloud(executable: string): CloudCli {
+  return (home, signal, args, prompt) =>
+    new Promise((resolve, reject) => {
+      const child = execFile(
+        executable,
+        ["cloud", ...args],
+        {
+          cwd: path.join(home, "chat"),
+          env: codexEnv(home),
+          signal,
+          encoding: "utf8",
+          windowsHide: true,
+          shell: false,
+          maxBuffer: 1024 * 1024,
+        },
+        (err, stdout) => {
+          if (err)
+            reject(
+              new Error(
+                "Codex Cloud 요청을 확인하지 못했습니다. 공식 화면에서 환경, 브랜치와 최근 작업을 확인하세요.",
+              ),
+            )
+          else resolve(stdout.trim())
+        },
+      )
+      child.stdin?.on("error", () => {})
+      child.stdin?.end(prompt)
+    })
+}
+type Factory = (home: string, signal: AbortSignal) => Promise<Rpc>
+export class Subscriptions {
+  private cloud?: CloudCli
+  private create: Factory
+  private store: Store
+  private root: string
+  private active = new Map<string, AbortController>()
+  private authorize: (id: string, url: string) => Promise<void>
+  constructor(
+    store: Store,
+    root: string,
+    create: Factory,
+    authorize: (id: string, url: string) => Promise<void>,
+    cloud?: CloudCli,
+  ) {
+    this.cloud = cloud
+    this.store = store
+    this.root = root
+    this.create = create
+    this.authorize = authorize
+  }
+  private async run<T>(
+    key: string,
+    task: (rpc: Rpc, home: string, signal: AbortSignal) => Promise<T>,
+    timeout: number,
+    signal?: AbortSignal,
+  ) {
+    check(
+      /^[a-f0-9]{32}$/.test(key) && this.store.get("accounts", key).provider === "codex",
+      "Codex 계정을 선택하세요.",
+    )
+    check(!this.active.has(key), "이 계정에서 진행 중인 요청을 먼저 마치세요.")
+    const controller = new AbortController()
+    const abort = () => controller.abort(signal?.reason)
+    signal?.throwIfAborted()
+    signal?.addEventListener("abort", abort, { once: true })
+    this.active.set(key, controller)
+    const timer = setTimeout(() => controller.abort(new Error("Codex 응답 시간이 초과되었습니다.")), timeout)
+    let rpc: Rpc | undefined
+    try {
+      const home = path.join(this.root, "codex", key)
+      rpc = await this.create(home, controller.signal)
+      return await task(rpc, home, controller.signal)
+    } catch (e) {
+      if (controller.signal.aborted) throw controller.signal.reason
+      if (e instanceof z.ZodError) throw new Error("Codex의 계정 정보 또는 응답 형식을 확인할 수 없습니다.")
+      throw e
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", abort)
+      await rpc?.close()
+      this.active.delete(key)
+    }
+  }
+  close() {
+    for (const controller of this.active.values()) controller.abort(new Stop("paused", "앱 종료"))
+  }
+  private async inspect(rpc: Rpc, key: string) {
+    const { account } = accountSchema.parse(await rpc.call("account/read", { refreshToken: false }))
+    if (!account)
+      return {
+        identity: "",
+        status: { signedIn: false, reason: "ChatGPT 로그인이 필요합니다.", confirmed: false } as Subscription,
+      }
+    const {
+      accountId,
+      snapshot,
+      status: info,
+    } = readUsage(await rpc.call("account/rateLimits/read"), account.planType)
+    const identity = createHash("sha256")
+      .update([key, account.email, account.planType, accountId].join("\0"))
+      .digest("hex")
+    const confirmed = this.store.list("approvals").some((v) => v.id === key && v.identity === identity)
+    const status: Subscription = {
+      signedIn: true,
+      label: account.email.replace(/^(.).+@/, "$1•••@"),
+      plan: account.planType,
+      confirmed,
+      ...info,
+    }
+    return { identity, status, snapshot }
+  }
+  async account(key: string, action: string): Promise<Subscription> {
+    check(
+      ["login", "status", "logout", "confirm", "revoke", "cancel"].includes(action),
+      "잘못된 계정 작업입니다.",
+    )
+    if (action === "cancel") {
+      this.active.get(key)?.abort(new Stop("cancelled", "사용자가 연결을 취소했습니다."))
+      return { signedIn: false, confirmed: false, reason: "연결을 취소했습니다." }
+    }
+    return this.run(
+      key,
+      async (rpc) => {
+        if (action === "logout" || action === "revoke" || action === "login")
+          this.store.put("approvals", { id: key, identity: "" })
+        if (action === "logout") {
+          await rpc.call("account/logout")
+          return { signedIn: false, confirmed: false, reason: "로그아웃했습니다." }
+        }
+        if (action === "login") {
+          const { authUrl, loginId } = loginDestination(
+            await rpc.call("account/login/start", { type: "chatgpt" }),
+          )
+          const [done] = await Promise.all([
+            rpc.notice("account/login/completed"),
+            this.authorize(key, authUrl),
+          ])
+          check(done.loginId === loginId && done.success === true, "ChatGPT 로그인을 완료하지 못했습니다.")
+        }
+        const { identity, status } = await this.inspect(rpc, key)
+        if (action === "confirm") {
+          check(status.signedIn && !status.reason && identity, status.reason || "계정을 먼저 확인하세요.")
+          this.store.put("approvals", { id: key, identity })
+          status.confirmed = true
+        }
+        return status
+      },
+      action === "login" ? 180000 : 30000,
+    )
+  }
+  async submit(sessionId: string, key: string, environment: string, branch: string, value: string) {
+    check(
+      typeof value === "string" && value.trim() && value.length <= 16000,
+      "클라우드에 보낼 요청을 입력하세요.",
+    )
+    const prompt = clean(value.trim())
+    check(
+      /^[\p{L}\d][\p{L}\d_. /-]{0,139}$/u.test(clean(environment)) && !environment.includes(".."),
+      "Codex 환경 이름 또는 ID를 확인하세요.",
+    )
+    check(
+      /^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,140}$/.test(clean(branch)) &&
+        !branch.includes("..") &&
+        !branch.endsWith("/"),
+      "Git 브랜치를 확인하세요.",
+    )
+    const selected = () => {
+      const session = this.store.get("sessions", sessionId)
+      check(session.cloudAccount === key && session.direct, "Codex 직접 연결을 선택하세요.")
+      return session
+    }
+    selected()
+    return this.run(
+      key,
+      async (rpc, home, signal) => {
+        const { status } = await this.inspect(rpc, key)
+        check(status.confirmed && !status.reason, status.reason || "자동 충전 설정을 확인하세요.")
+        check(this.cloud, "Codex Cloud를 실행할 수 없습니다.")
+        const session = selected()
+        const run = uid()
+        const target = { session: sessionId, id: run }
+        this.store.append(target, "cloud_pending", { environment, branch, text: prompt })
+        try {
+          const output = await this.cloud(
+            home,
+            signal,
+            ["exec", "--env", environment, "--branch", branch, "--attempts", "1", "-"],
+            prompt,
+          )
+          const link = taskLink("codex", output)
+          this.store.transaction(() => {
+            const latest = this.store.get("sessions", session.id)
+            latest.cloudLinks = { ...latest.cloudLinks, [key]: link }
+            if (latest.cloudAccount === key) delete latest.direct
+            if (["새 세션", "New session"].includes(latest.name))
+              latest.name = prompt.replace(/\s+/g, " ").slice(0, 42)
+            this.store.put("sessions", latest)
+            this.store.append(target, "cloud_submitted", { link })
+          })
+        } catch {
+          this.store.append(target, "cloud_unknown", {})
+          throw new Error(
+            "제출 결과가 불확실합니다. 중복 실행을 피하려면 재시도 전에 Codex Cloud의 작업 목록을 확인하세요.",
+          )
+        }
+      },
+      90000,
+    )
+  }
+  async status(sessionId: string, key: string) {
+    const session = this.store.get("sessions", sessionId)
+    check(session.cloudAccount === key && session.cloudLinks?.[key], "Codex 작업 링크를 연결하세요.")
+    const link = taskLink("codex", session.cloudLinks[key])
+    const task = new URL(link).pathname.split("/").at(-1)!
+    check(/^task_[a-z0-9_-]{6,128}$/i.test(task), "이 주소는 Codex 웹에서 확인하세요.")
+    return this.run(
+      key,
+      async (_rpc, home, signal) => {
+        check(this.cloud, "Codex Cloud를 실행할 수 없습니다.")
+        const result = await this.cloud(home, signal, ["status", task])
+        return redact(result).slice(0, 800)
+      },
+      30000,
+    )
+  }
+  direct: NonNullable<Engine["direct"]> = async (job, signal, save, event) => {
+    const key = job.subscription!
+    const session = this.store.get("sessions", job.session)
+    check(session.cloudAccount === key && session.direct, "이 요청에 연결된 계정을 다시 선택하세요.")
+    const cursor = job.steps.message.cursor
+    return this.run(
+      key,
+      async (rpc) => {
+        const { identity, status, snapshot } = await this.inspect(rpc, key)
+        check(!status.reason && snapshot, status.reason)
+        check(status.confirmed, "계정에서 자동 충전이 꺼져 있는지 확인한 뒤 직접 연결을 켜세요.")
+        check(
+          !cursor.identity || cursor.identity === identity,
+          "로그인 계정이 변경되었습니다. 새 세션을 여세요.",
+        )
+        const previous = cursor.thread
+        const result = await rpc.call(previous ? "thread/resume" : "thread/start", {
+          ...(previous ? { threadId: previous } : {}),
+          sandbox: "read-only",
+          approvalPolicy: "never",
+          modelProvider: "openai",
+        })
+        const thread = z.object({ thread: z.object({ id }) }).parse(result).thread.id
+        check(!previous || thread === previous, "같은 Codex 대화를 열 수 없습니다.")
+        cursor.identity = identity
+        cursor.thread = thread
+        save()
+        const attempt = uid()
+        let response = ""
+        let buffered = ""
+        const flush = (final = false) => {
+          // Keep possible multi-word credentials in the buffer until they can be redacted together.
+          const sensitive = buffered.search(
+            /-----BEGIN|\b(?:bearer|[\w-]*(?:token|api[_-]?key|secret)|password|authorization)\b/i,
+          )
+          const safeLength = sensitive < 0 ? buffered.length : sensitive
+          const prefix = buffered.slice(0, safeLength)
+          const split = final
+            ? buffered.length
+            : Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\n")) + 1
+          if (!split) return
+          const text = redact(buffered.slice(0, split))
+          buffered = buffered.slice(split)
+          response += text
+          event("stream", { profile: "codex", attempt, text })
+        }
+        rpc.listen(({ method, params }) => {
+          if (method === "account/rateLimits/updated") {
+            const changes = z.record(z.string(), z.unknown()).parse(params.rateLimits)
+            for (const [field, value] of Object.entries(changes)) if (value != null) snapshot[field] = value
+            const current = quota(snapshot, status.plan!)
+            if (current.reason) this.active.get(key)?.abort(new Stop("policy", current.reason))
+          }
+          if (params.threadId !== thread) return
+          if (method === "item/agentMessage/delta" && typeof params.delta === "string") {
+            buffered += params.delta
+            if (response.length + buffered.length > 64000)
+              this.active.get(key)?.abort(new Stop("failure", "응답이 너무 깁니다."))
+            else flush()
+          }
+        })
+        signal.throwIfAborted()
+        const [completed] = await Promise.all([
+          rpc.notice("turn/completed"),
+          rpc.call("turn/start", {
+            threadId: thread,
+            input: [{ type: "text", text: clean(job.prompt!), text_elements: [] }],
+            approvalPolicy: "never",
+            sandboxPolicy: { type: "readOnly", networkAccess: false },
+          }),
+        ])
+        check(
+          completed.threadId === thread && (completed.turn as { status?: string })?.status === "completed",
+          "Codex 응답이 중단되었습니다. 한도와 인증을 확인하세요.",
+        )
+        flush(true)
+        check(response.trim(), "응답 내용이 없습니다.")
+        return response
+      },
+      600000,
+      signal,
+    )
+  }
+}
