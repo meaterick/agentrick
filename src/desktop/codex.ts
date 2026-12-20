@@ -8,7 +8,7 @@ import { directory } from "../core/files.ts"
 import type { Engine } from "../core/engine.ts"
 import { Stop } from "../core/agents.ts"
 import { uid, type Store } from "../core/store.ts"
-import { taskLink, type Subscription } from "../shared/cloud.ts"
+import { taskLink, type Subscription, type TokenUsage } from "../shared/cloud.ts"
 import { check, clean, redact } from "../shared/safety.ts"
 import { createRedactingStream, SessionExpiredError, type ProviderAdapter } from "./cli.ts"
 import { classifyProviderError, DEFAULT_QUOTA_COOLDOWN_SEC, parseResetTime } from "./failover.ts"
@@ -156,7 +156,7 @@ export async function connectCodex(executable: string, home: string, signal: Abo
   }
   try {
     await rpc.call("initialize", {
-      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.2.0" },
+      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.3.0" },
       capabilities: { experimentalApi: false },
     })
     send({ method: "initialized", params: {} })
@@ -630,12 +630,39 @@ export class Subscriptions {
             if (options.expectedIdentity && options.expectedIdentity !== groupIdentity) {
               throw new SessionExpiredError("로그인 계정이 변경되었습니다.")
             }
+            const mode = options.agentMode ?? "auto"
+            const workspaceCwd = mode !== "chat" && options.cwd ? directory(options.cwd) : undefined
+            const sandbox =
+              mode === "full-auto"
+                ? "danger-full-access"
+                : mode === "accept-edits" || mode === "auto"
+                  ? "workspace-write"
+                  : "read-only"
+            const networkAccess = (mode === "auto" || mode === "full-auto") && options.webSearch !== false
+            const sandboxPolicy =
+              sandbox === "danger-full-access"
+                ? { type: "dangerFullAccess" as const }
+                : sandbox === "workspace-write" && workspaceCwd
+                  ? {
+                      type: "workspaceWrite" as const,
+                      writableRoots: [workspaceCwd],
+                      networkAccess,
+                      excludeTmpdirEnvVar: false,
+                      excludeSlashTmp: false,
+                    }
+                  : { type: "readOnly" as const, networkAccess }
+            const configOverrides: Record<string, unknown> = {}
+            if (options.webSearch !== false && mode !== "chat") configOverrides.web_search = true
+
             const previous = options.sessionId
             let thread: string
             try {
               const result = await rpc.call(previous ? "thread/resume" : "thread/start", {
                 ...(previous ? { threadId: previous } : {}),
-                sandbox: "read-only",
+                ...(workspaceCwd ? { cwd: workspaceCwd } : {}),
+                ...(options.model?.trim() ? { model: options.model.trim() } : {}),
+                ...(Object.keys(configOverrides).length ? { config: configOverrides } : {}),
+                sandbox,
                 approvalPolicy: "never",
                 modelProvider: "openai",
               })
@@ -647,6 +674,7 @@ export class Subscriptions {
             }
             options.onSession?.(thread, groupIdentity)
             const redactor = createRedactingStream(options.onDelta)
+            let usage: TokenUsage | undefined
             rpc.listen(({ method, params }) => {
               if (method === "account/rateLimits/updated") {
                 const changes = z.record(z.string(), z.unknown()).parse(params.rateLimits)
@@ -668,6 +696,72 @@ export class Subscriptions {
               if (method === "item/agentMessage/delta" && typeof params.delta === "string") {
                 if (!redactor.push(params.delta))
                   this.active.get(key)?.abort(new Stop("failure", "응답이 너무 깁니다."))
+              } else if (
+                (method === "item/started" || method === "item/completed") &&
+                params.item &&
+                typeof params.item === "object"
+              ) {
+                const item = params.item as Record<string, unknown>
+                const itemType = typeof item.type === "string" ? item.type : ""
+                const itemStatus: "running" | "done" | "error" =
+                  method === "item/started"
+                    ? "running"
+                    : item.status === "failed" || item.status === "declined" || item.error
+                      ? "error"
+                      : "done"
+                if (itemType === "commandExecution" && typeof item.command === "string") {
+                  options.onTool?.({
+                    tool: "Bash",
+                    summary: redact(item.command).slice(0, 120),
+                    status: itemStatus,
+                  })
+                } else if (itemType === "fileChange" && Array.isArray(item.changes)) {
+                  const files = item.changes
+                    .map((c) =>
+                      c && typeof c === "object" && typeof (c as { path?: unknown }).path === "string"
+                        ? (c as { path: string }).path
+                        : "",
+                    )
+                    .filter(Boolean)
+                    .slice(0, 4)
+                    .join(", ")
+                  options.onTool?.({
+                    tool: "Edit",
+                    summary: files || "파일 변경",
+                    status: itemStatus,
+                  })
+                } else if (itemType === "mcpToolCall") {
+                  const server = typeof item.server === "string" ? item.server : "mcp"
+                  const tool = typeof item.tool === "string" ? item.tool : "tool"
+                  options.onTool?.({ tool: `MCP:${server}`, summary: tool, status: itemStatus })
+                } else if (itemType === "webSearch") {
+                  const q = typeof item.query === "string" ? item.query : "웹 검색"
+                  options.onTool?.({ tool: "WebSearch", summary: redact(q).slice(0, 120), status: itemStatus })
+                } else if (itemType === "collabAgentToolCall") {
+                  options.onTool?.({
+                    tool: "SubAgent",
+                    summary: typeof item.tool === "string" ? item.tool : "협업 에이전트",
+                    status: itemStatus,
+                  })
+                }
+              } else if (method === "thread/tokenUsage/updated" && params.tokenUsage && typeof params.tokenUsage === "object") {
+                const tu = params.tokenUsage as Record<string, unknown>
+                const last =
+                  tu.last && typeof tu.last === "object" ? (tu.last as Record<string, unknown>) : tu
+                const input = typeof last.inputTokens === "number" ? last.inputTokens : undefined
+                const cacheRead =
+                  typeof last.cachedInputTokens === "number" ? last.cachedInputTokens : undefined
+                const output = typeof last.outputTokens === "number" ? last.outputTokens : undefined
+                const thinking =
+                  typeof last.reasoningOutputTokens === "number" ? last.reasoningOutputTokens : undefined
+                if (input != null || output != null) {
+                  usage = {
+                    ...(input != null ? { input } : {}),
+                    ...(cacheRead != null ? { cacheRead } : {}),
+                    ...(output != null ? { output } : {}),
+                    ...(thinking != null ? { thinking } : {}),
+                  }
+                }
               }
             })
             options.signal.throwIfAborted()
@@ -675,9 +769,12 @@ export class Subscriptions {
               rpc.notice("turn/completed"),
               rpc.call("turn/start", {
                 threadId: thread,
+                ...(workspaceCwd ? { cwd: workspaceCwd } : {}),
+                ...(options.model?.trim() ? { model: options.model.trim() } : {}),
+                ...(options.effort ? { effort: options.effort } : {}),
                 input: [{ type: "text", text: clean(options.prompt), text_elements: [] }],
                 approvalPolicy: "never",
-                sandboxPolicy: { type: "readOnly", networkAccess: false },
+                sandboxPolicy,
               }),
             ])
             const turnInfo = completed.turn as { status?: string; error?: { message?: string } } | undefined
@@ -691,7 +788,7 @@ export class Subscriptions {
             }
             const text = redactor.finish().trim()
             check(text, "응답 내용이 없습니다.")
-            return { text, sessionId: thread, identity: groupIdentity }
+            return { text, sessionId: thread, identity: groupIdentity, usage }
           },
           600000,
           options.signal,

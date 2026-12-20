@@ -691,6 +691,57 @@ dialog.wide {
 .chain-pills {
   gap: 5px;
 }
+.capabilities-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid #e1e3dc;
+  background: #fafaf7;
+}
+.capabilities-panel h4,
+.failover-options h4 {
+  font-size: 12px;
+  font-weight: 700;
+  color: #4b4d47;
+  margin: 0;
+}
+.cap-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cap-tag {
+  font: 500 11px var(--mono);
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #eceee7;
+  color: #363932;
+}
+.cap-tag.mcp {
+  background: #e7effa;
+  color: #1f4f8c;
+}
+.cap-muted {
+  font-size: 12px;
+  color: var(--muted);
+}
+.cap-links {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cap-links code {
+  font-size: 11px;
+  word-break: break-all;
+}
+.assistant-line .usage-meta {
+  margin-top: 8px;
+  font: 500 11px var(--mono);
+  color: var(--muted);
+  opacity: 0.85;
+}
 @media (max-width: 1080px) {
   .terminal-view .context,
   .terminal-view .conversation,

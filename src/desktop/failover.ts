@@ -1,8 +1,14 @@
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
 import { redact } from "../shared/safety.ts"
 import type { Entry } from "../shared/model.ts"
 
+const execFileAsync = promisify(execFile)
+
 export const RESEED_HISTORY_CAP = 12288
+export const AGENT_RESEED_HISTORY_CAP = 6144
 export const WORKSPACE_FILES_CAP = 12288
+export const GIT_STATE_CAP = 1024
 export const DEFAULT_QUOTA_COOLDOWN_SEC = 300
 
 export type FailureKind = "quota" | "temporary" | "authentication" | "policy" | "failure"
@@ -24,6 +30,7 @@ export interface HandoffResult {
   historyChars: number
   truncated: boolean
   includedFiles: string[]
+  overheadChars: number
 }
 
 const QUOTA_PATTERNS = [
@@ -233,6 +240,36 @@ function renderBoundedFiles(files: FileSnapshot[], cap: number) {
   return { body: sections.join("\n\n"), included }
 }
 
+export async function readGitWorkspaceState(cwd: string): Promise<string> {
+  try {
+    const [statusRes, diffRes] = await Promise.all([
+      execFileAsync("git", ["status", "--short", "--branch"], {
+        cwd,
+        timeout: 2000,
+        maxBuffer: 32768,
+        windowsHide: true,
+      }).catch(() => null),
+      execFileAsync("git", ["diff", "--stat"], {
+        cwd,
+        timeout: 2000,
+        maxBuffer: 32768,
+        windowsHide: true,
+      }).catch(() => null),
+    ])
+    const status = statusRes?.stdout?.trim() ?? ""
+    const diffStat = diffRes?.stdout?.trim() ?? ""
+    const lines = status.split(/\r?\n/).filter(Boolean)
+    // Skip clean repos with only branch header (`## main`) and no changed files.
+    const hasChanges = lines.some((line) => !line.startsWith("##")) || !!diffStat
+    if (!hasChanges) return ""
+    const combined = [status, diffStat].filter(Boolean).join("\n")
+    const safe = redact(combined)
+    return safe.length > GIT_STATE_CAP ? safe.slice(0, GIT_STATE_CAP - 15) + "\n...(truncated)" : safe
+  } catch {
+    return ""
+  }
+}
+
 export function buildHandoffPrompt(opts: {
   mode: "direct" | "delta" | "reseed"
   prompt: string
@@ -241,20 +278,25 @@ export function buildHandoffPrompt(opts: {
   fromLabel?: string
   toLabel?: string
   files?: FileSnapshot[]
+  workspaceState?: string
   cap?: number
 }): HandoffResult {
   const safePrompt = redact(opts.prompt.trim())
   const cap = opts.cap ?? RESEED_HISTORY_CAP
 
   if (opts.mode === "direct") {
-    return { text: safePrompt, historyChars: 0, truncated: false, includedFiles: [] }
+    return { text: safePrompt, historyChars: 0, truncated: false, includedFiles: [], overheadChars: 0 }
   }
+
+  const safeWorkspace = opts.workspaceState?.trim()
+    ? redact(opts.workspaceState.trim()).slice(0, GIT_STATE_CAP)
+    : ""
 
   if (opts.mode === "delta") {
     const history = renderBoundedTurns(opts.transcript, cap)
     const files = opts.files?.length ? renderBoundedFiles(opts.files, WORKSPACE_FILES_CAP) : { body: "", included: [] }
-    if (!history.body && !files.body) {
-      return { text: safePrompt, historyChars: 0, truncated: false, includedFiles: [] }
+    if (!history.body && !files.body && !safeWorkspace) {
+      return { text: safePrompt, historyChars: 0, truncated: false, includedFiles: [], overheadChars: 0 }
     }
     const parts: string[] = []
     if (history.body) {
@@ -263,15 +305,20 @@ export function buildHandoffPrompt(opts: {
         `<conversation_updates>\n${history.body}\n</conversation_updates>`,
       )
     }
+    if (safeWorkspace) {
+      parts.push(`<workspace_state>\n${safeWorkspace}\n</workspace_state>`)
+    }
     if (files.body) {
       parts.push(`<workspace_files>\n${files.body}\n</workspace_files>`)
     }
     parts.push(`<current_request>\n${safePrompt}\n</current_request>`)
+    const text = parts.join("\n\n")
     return {
-      text: parts.join("\n\n"),
+      text,
       historyChars: history.chars,
       truncated: history.truncated,
       includedFiles: files.included,
+      overheadChars: Math.max(0, text.length - safePrompt.length),
     }
   }
 
@@ -279,8 +326,8 @@ export function buildHandoffPrompt(opts: {
   const history = renderBoundedTurns(opts.transcript, cap)
   const files = opts.files?.length ? renderBoundedFiles(opts.files, WORKSPACE_FILES_CAP) : { body: "", included: [] }
   const safePartial = opts.partial?.trim() ? redact(opts.partial.trim()).slice(-4096) : ""
-  if (!history.body && !safePartial && !files.body) {
-    return { text: safePrompt, historyChars: 0, truncated: false, includedFiles: [] }
+  if (!history.body && !safePartial && !files.body && !safeWorkspace) {
+    return { text: safePrompt, historyChars: 0, truncated: false, includedFiles: [], overheadChars: 0 }
   }
   const parts: string[] = [
     opts.fromLabel
@@ -289,6 +336,11 @@ export function buildHandoffPrompt(opts: {
   ]
   if (history.body) {
     parts.push(`<conversation_history>\n${history.body}\n</conversation_history>`)
+  }
+  if (safeWorkspace) {
+    parts.push(
+      `<workspace_state>\n현재 프로젝트 폴더의 변경 상태입니다. 필요한 파일은 직접 읽어 확인하세요.\n${safeWorkspace}\n</workspace_state>`,
+    )
   }
   if (safePartial) {
     parts.push(
@@ -299,11 +351,13 @@ export function buildHandoffPrompt(opts: {
     parts.push(`<workspace_files>\n${files.body}\n</workspace_files>`)
   }
   parts.push(`<current_request>\n${safePrompt}\n</current_request>`)
+  const text = parts.join("\n\n")
   return {
-    text: parts.join("\n\n"),
+    text,
     historyChars: history.chars,
     truncated: history.truncated,
     includedFiles: files.included,
+    overheadChars: Math.max(0, text.length - safePrompt.length),
   }
 }
 

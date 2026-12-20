@@ -19,10 +19,10 @@ Windows 10/11 x64용 한국어 데스크톱 앱입니다. Electron, React, TypeS
 
 | 서비스 | 앱에서 사용할 수 있는 기능 | 구독과 추가 과금 확인 |
 | --- | --- | --- |
-| [Codex](https://developers.openai.com/codex/app-server) | ChatGPT 로그인, 잔여량 확인, 조건부 직접 대화, **통합 자동 전환 연동**, [Codex Cloud](https://developers.openai.com/codex/cloud) 제출, 공식 웹 열기 | 개인 Plus·Pro에서 포함량 사용 가능, 추가 크레딧 0, 자동 충전 해제를 확인해야 직접 실행 및 자동 전환 연동 가능 |
-| [Claude Code](https://code.claude.com/docs/en/claude-code-on-the-web) | 공식 [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) 로그인·자동 감지·**통합 자동 전환 연동**, 공식 웹 로그인, 사용량 설정, 클라우드 작업 링크 | PC에 설치된 공식 `claude` CLI의 구독 로그인(`claude.ai`)을 그대로 사용하며 overage 전환 시 자동 차단. Settings → Usage에서 추가 크레딧 해제 확인 |
-| [Gemini](https://antigravity.google/docs/remote-agents/) | 공식 Gemini CLI 감지·**통합 자동 전환 연동**, Google Antigravity 공식 웹 로그인과 Remote Agents 작업 링크 | 설치된 `gemini` CLI 인증(API 키·Vertex AI·Code Assist)을 자동 전환 풀에 연동하거나, CLI가 없으면 공식 웹 창으로 문맥 인계 사용 |
-| [Command Code / DeepSeek](https://commandcode.ai/docs/cloud) | 공식 로그인과 사용량 확인 | Cloud 실행 요금이 시간당 $0.10이며 [추가 크레딧](https://commandcode.ai/docs/resources/usage-limits)이 소비될 수 있어 직접 실행과 클라우드 실행 차단 |
+| [Codex](https://developers.openai.com/codex/app-server) | ChatGPT 로그인, 잔여량 확인, 조건부 직접 대화, **통합 자동 전환(Workspace Write·웹 검색·Effort)**, [Codex Cloud](https://developers.openai.com/codex/cloud) 제출, 공식 웹 열기 | 개인 Plus·Pro에서 포함량 사용 가능, 추가 크레딧 0, 자동 충전 해제를 확인해야 직접 실행 및 자동 전환 연동 가능 |
+| [Claude Code](https://code.claude.com/docs/en/claude-code-on-the-web) | 공식 [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) 도구·MCP·Skills·Hooks·**Remote Control(Connect)**·**통합 자동 전환**, 공식 웹 로그인, 클라우드 작업 링크 | PC에 설치된 공식 `claude` CLI의 구독 로그인(`claude.ai`)을 그대로 사용하며 overage 전환 시 자동 차단. Settings → Usage에서 추가 크레딧 해제 확인 |
+| [Gemini / Antigravity](https://antigravity.google/docs/cli/headless/) | 공식 **Antigravity CLI(`agy`)** 사용량 조회·Remote Control·도구 실행, Gemini CLI(`gemini`) 폴백, Google Antigravity 공식 웹 작업 링크 | 설치된 `agy`(권장) 또는 `gemini` CLI를 자동 전환 풀에 연동하며, CLI가 없으면 공식 웹 창으로 문맥 인계 사용 |
+| [Command Code / DeepSeek](https://commandcode.ai/docs/headless) | 공식 **로컬 CLI(`cmd` / Windows는 `cmdc`)** 자동 전환 연동, 공식 로그인과 사용량 확인 | 로컬 CLI의 무료·구독 티어만 사용하며, 시간당 $0.10가 차감되는 Command Code Cloud 실행은 계속 차단 |
 
 ### Codex 구독으로 직접 대화
 
@@ -33,15 +33,16 @@ Windows 10/11 x64용 한국어 데스크톱 앱입니다. Electron, React, TypeS
 - 직접 대화는 입력한 텍스트를 전달하고 응답을 스트리밍합니다. 후속 요청은 계정별 Codex 스레드 ID로 재개합니다. 승인 폴더와 다른 세션의 대화는 업로드하지 않습니다. 로컬 파일 편집과 워크플로 노드에는 모의 프로필을 사용합니다.
 - 비밀번호나 API 키를 Agentrick에 입력할 필요가 없습니다. 공식 CLI가 계정별로 분리된 설정과 OS 보안 저장소를 사용합니다. 공식 웹의 인증은 별도 브라우저 프로필에서 처리합니다. 계정을 삭제하려면 해당 창을 모두 닫고 계정 패널의 휴지통을 누릅니다. 로컬 대화 내역과 서비스에 남은 작업은 별도로 유지됩니다.
 
-### 통합 자동 전환 연동 (Claude · Codex · Gemini)
+### 통합 자동 전환 연동 (Claude · Codex · Antigravity/Gemini · Command Code)
 
 세션에서 `/auto`를 입력하거나 **계정 및 클라우드 → 자동 전환 연동**을 엽니다.
 
-- **자동 연동 및 로컬 CLI 감지**: Codex, Claude Code CLI(`claude`), Gemini CLI(`gemini`) 계정에 로그인하고 과금 해제 확인을 마치면 자동으로 전환 우선순위에 추가됩니다. 이미 PC 터미널에 로그인된 `claude`·`gemini` CLI가 있으면 **PC CLI 로그인 자동 감지** 버튼 한 번으로 자동 등록·연동됩니다.
-- **우선순위 전환 및 문맥 인계**: `↑`/`↓` 버튼으로 계정 우선순위를 지정합니다. 실행 전 또는 응답 도중 현재 계정의 AI 사용량이 소진되면 해당 계정을 갱신 시각(`resetsAt`)까지 SQLite 쿨다운에 기록하고, 최근 대화(최대 12,288자)와 중단 전까지의 부분 응답을 민감 정보 마스킹 후 다음 우선순위 계정으로 자동 인계해 작업을 계속합니다. 같은 서비스에 중복 등록된 동일 계정은 자동으로 건너뜁니다.
-- **세션 유지 및 우선순위 자동 복귀**: 상위 계정이 쿨다운 중이면 현재 전환된 계정의 네이티브 세션(`thread/resume`, `--resume`)을 그대로 이어서 사용합니다. 상위 계정의 쿨다운이 끝나면 다음 턴에서 자동으로 상위 계정으로 복귀하며, 그사이 다른 계정이 처리한 대화 변경분만 선별적으로 전달합니다.
-- **전체 소진 시 자동 대기 및 재개**: 연동된 모든 계정의 사용량이 소진되면 가장 빠른 갱신 시각까지 대기(`waiting`) 상태로 전환되고, 카운트다운 종료 시 자동으로 작업을 재개합니다(앱을 껐다 켜도 복원). 원하면 **공식 웹으로 문맥 인계** 버튼으로 클립보드 복사 후 공식 웹에서 즉시 이어갈 수 있습니다.
-- **과금·보안 가드**: Agentrick은 OAuth 토큰이나 API 키를 직접 읽거나 저장하지 않으며, 모든 프롬프트·인계 문맥·스트림 출력에서 자격 증명 패턴을 마스킹합니다. 승인된 작업 파일의 인계 포함 여부는 기본 해제(`false`)이며 옵션으로 선택할 수 있습니다.
+- **일반 CLI와 동일한 1:1 사용량 소비 (오버헤드 0)**: 일반 턴과 같은 계정의 후속 턴에서는 추가 시스템 프롬프트·래퍼·파일 덤프·별도 요약 LLM 호출 없이 **입력한 프롬프트를 그대로 전달**하고 각 CLI의 네이티브 세션 재개(`--resume`, `--conversation`, `thread/resume`)와 프롬프트 캐시를 그대로 유지합니다. 응답 하단에서 실제 토큰·캐시율과 `추가 오버헤드 0`을 확인할 수 있습니다.
+- **네이티브 코딩 에이전트 기능 그대로 적용**: 선택한 실제 프로젝트 폴더(`cwd`)에서 실행하며, 실행 모드(`/mode`: 자동·편집 허용·계획/읽기 전용·전체 허용·텍스트만), 추론 강도(`--effort`), 모델 지정, PC에 설정된 MCP 서버·Skills·Hooks·`CLAUDE.md`·`AGENTS.md`·`GEMINI.md`, Codex 실시간 웹 검색, **Claude / Antigravity Remote Control(`/connect`)**, **네이티브 CLI 터미널 열기(`/terminal`)**를 모두 사용할 수 있습니다. 읽기 전용 폴더에서는 자동으로 `계획·읽기 전용` 모드로 제한됩니다.
+- **자동 연동 및 로컬 CLI 감지**: Codex, Claude Code CLI(`claude`), Antigravity/Gemini CLI(`agy`/`gemini`), Command Code 로컬 CLI(`cmd`/`cmdc`)에 로그인하고 확인을 마치면 자동으로 전환 우선순위에 추가됩니다. **PC CLI 로그인 자동 감지** 버튼 한 번으로 PC에 로그인된 CLI를 일괄 등록·연동할 수 있습니다.
+- **우선순위 전환 및 경량 문맥 인계**: `↑`/`↓` 버튼으로 우선순위를 지정합니다. 사용량이 소진되면 SQLite 쿨다운에 갱신 시각(`resetsAt`)을 기록하고, **전환이 발생하는 순간에만** 로컬에서 생성한(0 토큰) 최근 대화 요약·`git status/diff --stat` 변경 파일 목록·부분 응답을 민감 정보 마스킹 후 다음 계정으로 인계합니다. 상위 계정의 쿨다운이 끝나면 다음 턴에서 자동으로 복귀하며 변경분만 선별 전달합니다.
+- **전체 소진 시 자동 대기 및 재개**: 모든 연동 계정이 소진되면 가장 빠른 갱신 시각까지 대기(`waiting`) 후 자동으로 재개합니다(앱 재시작 후에도 복원). 원하면 **공식 웹으로 이어가기** 버튼으로 클립보드 복사 후 공식 웹에서 즉시 이어갈 수 있습니다.
+- **과금·보안 가드**: Agentrick은 OAuth 토큰이나 API 키를 읽거나 저장하지 않으며, MCP 설정에서도 서버 이름만 표시합니다. 모든 프롬프트·인계 문맥·도구 로그·스트림 출력에서 자격 증명 패턴을 마스킹합니다.
 
 ### PC를 끈 뒤에도 실행
 
@@ -54,7 +55,7 @@ Windows 10/11 x64용 한국어 데스크톱 앱입니다. Electron, React, TypeS
 ## 세션
 
 - **Enter**로 전송하고 **Shift + Enter**로 줄을 바꿉니다. **Esc** 또는 중지 버튼으로 실행을 중지합니다. 빈 입력창에서 ↑와 ↓로 이전 요청을 살펴봅니다.
-- `/`를 누른 뒤 방향키와 **Tab**으로 명령을 완성합니다. `/login`, `/auto`, `/usage`, `/model`, `/resume`, `/new`, `/clear`, `/workflow`, `/help`를 지원합니다. **Ctrl + N**은 새 세션, **Ctrl + K**는 세션 검색입니다.
+- `/`를 누른 뒤 방향키와 **Tab**으로 명령을 완성합니다. `/login`, `/auto`, `/mode`, `/connect`, `/terminal`, `/usage`, `/model`, `/resume`, `/new`, `/clear`, `/workflow`, `/help`를 지원합니다. **Ctrl + N**은 새 세션, **Ctrl + K**는 세션 검색입니다.
 - 입력창의 폴더 이름을 눌러 프로젝트를 등록하고 읽기 전용 또는 읽기 및 쓰기를 승인합니다. 작업 파일에는 폴더 기준 상대 경로를 한 줄에 하나씩 최대 16개까지 지정합니다. 기존 하위 폴더의 UTF-8 텍스트 파일을 파일당 256 KiB까지 지원합니다. 기본 폴더는 `%LOCALAPPDATA%\agentrick\project`입니다.
 - 빈 세션의 **모델 인계 예제**를 선택하고 요청을 전송합니다. Mock A가 `sample.txt`를 수정하고 새 파일을 만든 뒤 한도가 소진됩니다. 같은 그룹의 A2를 건너뛰고 Mock B가 작업을 이어받습니다. 대화에서 변경 파일을 눌러 diff를 확인합니다. 앱을 종료했다가 다시 열고 `인계한 작업 파일을 보여 줘.`라고 입력하면 Mock B가 두 파일을 읽어 보여 줍니다.
 - **실행 기록**에서 로그, 입력값, 결과, 실행 ID와 노드별 시도를 확인합니다. 일시정지는 실행 중인 노드가 끝나면 적용됩니다. 중단된 쓰기는 결과를 확인한 다음 완료 처리하거나 재시도를 준비하고 실행을 재개합니다. `--slots 1`을 지정하면 동시 실행 슬롯을 한 개로 제한합니다.
@@ -88,6 +89,6 @@ npm start
 npm run dist:win
 ```
 
-빌드 결과는 `release\Agentrick-Setup-1.2.0.exe`와 `release\win-unpacked\Agentrick.exe`입니다. Windows CI는 설치기를 실행하고 설치된 앱에서 화면 테스트를 수행합니다. 배포 시 `package.json`과 잠금 파일의 버전을 올리고 일치하는 `vX.Y.Z` 태그를 푸시하면 Windows 검증을 거친 설치기가 GitHub Releases에 게시됩니다.
+빌드 결과는 `release\Agentrick-Setup-1.3.0.exe`와 `release\win-unpacked\Agentrick.exe`입니다. Windows CI는 설치기를 실행하고 설치된 앱에서 화면 테스트를 수행합니다. 배포 시 `package.json`과 잠금 파일의 버전을 올리고 일치하는 `vX.Y.Z` 태그를 푸시하면 Windows 검증을 거친 설치기가 GitHub Releases에 게시됩니다.
 
 자동 테스트는 공식 CLI의 비로그인 상태와 로그인 시작·취소를 실제로 확인합니다. 로그인 완료 뒤의 잔여량 조회, 메시지 스트리밍, 스레드 재개 및 클라우드 제출은 모의 응답으로 검증합니다. 실제 공급자 계정과 결제는 자동 테스트에서 사용하지 않습니다.

@@ -12,9 +12,11 @@ import {
   Link2,
   Monitor,
   Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Terminal,
   Trash2,
   Users,
   X,
@@ -25,11 +27,15 @@ import {
   type AccountAction,
   type AccountPage,
   type AccountStatus,
+  type AgentMode,
   type Browser,
   type FailoverConfig,
   type Provider,
+  type ReasoningEffort,
+  type RemoteProvider,
   type Subscription,
   type WebAccount,
+  type WorkspaceCapabilities,
 } from "../shared/cloud.ts"
 import type { Session } from "../shared/model.ts"
 import { call, ErrorLine, IconButton, message, Modal } from "./common.tsx"
@@ -82,6 +88,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
   const [pool, setPool] = useState<AccountStatus[]>([])
   const [poolBusy, setPoolBusy] = useState(false)
   const [config, setConfig] = useState<FailoverConfig>(failover)
+  const [caps, setCaps] = useState<WorkspaceCapabilities>()
 
   const isAuto = selected === AUTO_TAB
   const current = isAuto ? undefined : accounts.find((item) => item.id === selected)
@@ -102,9 +109,14 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
   async function loadPool(live = false) {
     setPoolBusy(true)
     try {
-      const [latestConfig, list] = await Promise.all([call("failover_get"), call("pool_status", live)])
+      const [latestConfig, list, capabilities] = await Promise.all([
+        call("failover_get"),
+        call("pool_status", live),
+        call("workspace_capabilities", session.id),
+      ])
       setConfig(latestConfig)
       setPool(list)
+      setCaps(capabilities)
     } catch (e) {
       setError(message(e))
     } finally {
@@ -114,7 +126,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
 
   useEffect(() => {
     void loadPool(false)
-  }, [accounts.length])
+  }, [accounts.length, session.resource])
 
   async function doWork(work: () => Promise<void>) {
     if (waiting) return
@@ -191,11 +203,29 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
   }, [selected])
 
   useEffect(() => {
-    if (current && (current.provider === "claude" || current.provider === "gemini") && !usage) {
+    if (
+      current &&
+      (current.provider === "claude" || current.provider === "gemini" || current.provider === "command") &&
+      !usage
+    ) {
       const cached = pool.find((p) => p.accountId === current.id)
       if (cached) setUsage(cached)
     }
   }, [selected, pool])
+
+  const toggleRemote = (target: RemoteProvider) =>
+    doWork(async () => {
+      const active = caps?.remoteControl[target]?.running
+      const next = await call("remote_control", target, active ? "stop" : "start", session.id)
+      await loadPool(false)
+      setStatus(next.url ? `원격 제어 연결 주소: ${next.url}` : next.message || "원격 제어 상태를 갱신했습니다.")
+    })
+
+  const openTerminal = (accountId?: string) =>
+    doWork(async () => {
+      const launched = await call("open_cli_terminal", session.id, accountId)
+      setStatus(`네이티브 CLI 터미널을 열었습니다: ${launched}`)
+    })
 
   const saveConfig = (next: FailoverConfig) =>
     doWork(async () => {
@@ -476,6 +506,61 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                 </div>
               )}
               <div className="failover-options">
+                <h4>네이티브 에이전트 실행 및 기능 연동 (일반 CLI와 동일한 사용량)</h4>
+                <div className="split">
+                  <label>
+                    실행 모드
+                    <select
+                      value={config.agentMode ?? "auto"}
+                      disabled={waiting}
+                      onChange={(e) =>
+                        void saveConfig({ ...config, agentMode: e.target.value as AgentMode })
+                      }
+                    >
+                      <option value="auto">자동 에이전트 (파일 편집·안전 명령·MCP)</option>
+                      <option value="accept-edits">편집 허용 (워크스페이스 수정 자동 허용)</option>
+                      <option value="plan">계획·읽기 전용 (수정 없이 분석)</option>
+                      <option value="full-auto">전체 허용 (신뢰 저장소 전용)</option>
+                      <option value="chat">텍스트 대화만 (도구 끄기)</option>
+                    </select>
+                  </label>
+                  <label>
+                    추론 강도 (Effort)
+                    <select
+                      value={config.effort ?? ""}
+                      disabled={waiting}
+                      onChange={(e) =>
+                        void saveConfig({ ...config, effort: e.target.value as ReasoningEffort })
+                      }
+                    >
+                      <option value="">CLI 기본값 (추가 토큰 없음)</option>
+                      <option value="low">Low</option>
+                      <option value="medium">Medium</option>
+                      <option value="high">High</option>
+                      <option value="max">Max</option>
+                    </select>
+                  </label>
+                </div>
+                <label className="inline">
+                  <input
+                    type="checkbox"
+                    checked={config.inheritHostConfig !== false}
+                    disabled={waiting}
+                    onChange={(e) =>
+                      void saveConfig({ ...config, inheritHostConfig: e.target.checked })
+                    }
+                  />
+                  PC 호스트 CLI 설정(MCP·Skills·Hooks·CLAUDE.md·AGENTS.md·GEMINI.md) 그대로 연동
+                </label>
+                <label className="inline">
+                  <input
+                    type="checkbox"
+                    checked={config.webSearch !== false}
+                    disabled={waiting}
+                    onChange={(e) => void saveConfig({ ...config, webSearch: e.target.checked })}
+                  />
+                  Codex 실시간 웹 검색 및 네트워크 도구 허용
+                </label>
                 <label className="inline">
                   <input
                     type="checkbox"
@@ -492,9 +577,76 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                     disabled={waiting}
                     onChange={(e) => void saveConfig({ ...config, includeFiles: e.target.checked })}
                   />
-                  계정 전환 시 승인된 세션 작업 파일 내용도 문맥 인계에 포함
+                  텍스트 전용 모드 등에서 승인된 작업 파일 내용을 프롬프트에 직접 포함 (기본 해제 = 0 오버헤드)
                 </label>
               </div>
+              {caps && (
+                <div className="capabilities-panel">
+                  <h4>감지된 워크스페이스 기능 · MCP · 원격 제어 (Connect)</h4>
+                  <div className="cap-tags">
+                    {caps.instructions.length > 0 ? (
+                      caps.instructions.map((file) => (
+                        <span key={file} className="cap-tag">
+                          {file}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="cap-muted">프로젝트 지침 파일(CLAUDE.md / AGENTS.md / GEMINI.md) 없음</span>
+                    )}
+                  </div>
+                  <div className="cap-tags">
+                    {caps.mcpServers.length > 0 ? (
+                      caps.mcpServers.map((s) => (
+                        <span key={`${s.source}:${s.name}`} className="cap-tag mcp">
+                          MCP · {s.name} ({s.source})
+                        </span>
+                      ))
+                    ) : (
+                      <span className="cap-muted">설정된 MCP 서버 없음</span>
+                    )}
+                  </div>
+                  <div className="account-actions">
+                    <button
+                      className="secondary"
+                      disabled={waiting || !caps.clis.claude.installed}
+                      onClick={() => toggleRemote("claude")}
+                    >
+                      <Radio />
+                      {caps.remoteControl.claude.running
+                        ? "Claude Connect 중지"
+                        : "Claude Remote Control (Connect)"}
+                    </button>
+                    <button
+                      className="secondary"
+                      disabled={waiting || caps.clis.gemini.flavor !== "agy"}
+                      onClick={() => toggleRemote("gemini")}
+                    >
+                      <Radio />
+                      {caps.remoteControl.gemini.running
+                        ? "Antigravity Connect 중지"
+                        : "Antigravity Remote Control"}
+                    </button>
+                    <button
+                      className="secondary"
+                      disabled={waiting || !linkedItems.length}
+                      onClick={() => openTerminal()}
+                    >
+                      <Terminal />
+                      네이티브 CLI 터미널 열기
+                    </button>
+                  </div>
+                  {(caps.remoteControl.claude.url || caps.remoteControl.gemini.url) && (
+                    <div className="cap-links">
+                      {caps.remoteControl.claude.url && (
+                        <code>Claude Connect: {caps.remoteControl.claude.url}</code>
+                      )}
+                      {caps.remoteControl.gemini.url && (
+                        <code>Antigravity Connect: {caps.remoteControl.gemini.url}</code>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           ) : !current ? (
             <>
@@ -545,8 +697,8 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
               )}
               <p className="account-hint">
                 <Users />
-                Claude, Codex(GPT), Gemini 계정을 각각 등록하고 로그인하면 통합 자동 전환 풀에 자동으로
-                연동됩니다.
+                Claude, Codex(GPT), Antigravity/Gemini, Command Code 로컬 CLI를 연동하면 일반 CLI와 동일한
+                사용량으로 작업하다가 한도 소진 시 다음 계정으로 자동 인계됩니다.
               </p>
             </>
           ) : (
@@ -644,20 +796,30 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   )}
                 </div>
               )}
-              {(provider === "claude" || provider === "gemini") && (
+              {(provider === "claude" || provider === "gemini" || provider === "command") && (
                 <div className="codex-subscription">
-                  <h4>앱에서 자동 전환 연동 (공식 CLI)</h4>
+                  <h4>앱에서 자동 전환 연동 (공식 로컬 CLI)</h4>
                   <p>
                     {provider === "claude"
-                      ? "PC에 설치된 공식 Claude Code CLI(claude) 로그인을 그대로 사용합니다. Agentrick은 토큰을 읽거나 저장하지 않습니다."
-                      : "PC에 설치된 공식 Gemini CLI(gemini)를 자동 전환 풀에 연동합니다. CLI가 없으면 아래 공식 클라우드 창으로 문맥 인계를 사용할 수 있습니다."}
+                      ? "PC에 설치된 공식 Claude Code CLI(claude)의 도구·MCP·Skills·Remote Control을 그대로 사용합니다. Agentrick은 토큰을 읽거나 저장하지 않습니다."
+                      : provider === "gemini"
+                        ? "PC에 설치된 공식 Antigravity CLI(agy) 또는 Gemini CLI(gemini)를 자동 전환 풀에 연동합니다. CLI가 없으면 아래 공식 클라우드 창으로 문맥 인계를 사용할 수 있습니다."
+                        : "PC에 설치된 공식 Command Code 로컬 CLI(cmd / Windows는 cmdc)를 시간당 클라우드 과금 없이 자동 전환 풀에 연동합니다."}
                   </p>
                   {usage?.signedIn && (
                     <div className="usage-row">
                       <b>
                         {usage.label}
                         {usage.plan ? ` · ${usage.plan}` : ""}
+                        {usage.cliFlavor ? ` (${usage.cliFlavor})` : ""}
                       </b>
+                      {usage.remaining?.map((n, i) => (
+                        <div key={i}>
+                          {usageRange(usage.durations?.[i], i)} · {n}% 남음
+                          {usage.resets?.[i] ? " · " + formatTime(usage.resets[i]) + " 갱신" : ""}
+                          <progress max={100} value={n} />
+                        </div>
+                      ))}
                       {usage.cooldownUntil && usage.cooldownUntil > Date.now() / 1000 && (
                         <div>한도 소진 · {formatTime(usage.cooldownUntil)} 갱신 예정</div>
                       )}
@@ -666,7 +828,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   {waiting && !authorizing && <p role="status">CLI 상태 확인 중…</p>}
                   {usage?.reason && <p role="status">{usage.reason}</p>}
                   <div className="account-actions">
-                    {provider === "claude" &&
+                    {(provider === "claude" || provider === "command" || usage?.cliFlavor === "agy") &&
                       (authorizing ? (
                         <button
                           className="secondary"
@@ -680,7 +842,13 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                           disabled={disabled}
                           onClick={() => inspect(usage?.signedIn ? "logout" : "login")}
                         >
-                          {usage?.signedIn ? "CLI 로그아웃" : "Claude CLI 로그인"}
+                          {usage?.signedIn
+                            ? "CLI 로그아웃"
+                            : provider === "claude"
+                              ? "Claude CLI 로그인"
+                              : provider === "command"
+                                ? "로컬 CLI 로그인"
+                                : "Antigravity CLI 로그인"}
                         </button>
                       ))}
                     <button className="secondary" disabled={disabled} onClick={() => inspect("status")}>
@@ -697,7 +865,9 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                       />
                       {provider === "claude"
                         ? "Claude Settings → Usage에서 추가 사용량(Usage credits)을 껐습니다. 자동 전환 연동에 포함합니다."
-                        : "Gemini CLI의 인증 및 과금·한도 설정을 확인했습니다. 자동 전환 연동에 포함합니다."}
+                        : provider === "command"
+                          ? "Command Code 로컬 CLI(무료·구독 티어)로만 실행하며 시간당 Cloud 과금은 사용하지 않습니다."
+                          : "Antigravity / Gemini CLI의 인증 및 과금·한도 설정을 확인했습니다. 자동 전환 연동에 포함합니다."}
                     </label>
                   )}
                   {usage?.confirmed && !usage.reason && (

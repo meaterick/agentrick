@@ -59,20 +59,32 @@ export class Runtime implements Operations {
     }
   }
   failoverConfig() {
-    if (this.remote) return { enabled: false, order: [], autoResume: false, includeFiles: false }
+    if (this.remote) {
+      return {
+        enabled: false,
+        order: [],
+        autoResume: false,
+        includeFiles: false,
+        agentMode: "chat" as const,
+        effort: "" as const,
+        webSearch: false,
+        inheritHostConfig: false,
+        models: {},
+      }
+    }
     const saved = this.store.find("failover", "default")
-    const valid = new Set(
-      this.store
-        .list("accounts")
-        .filter((a) => a.provider !== "command")
-        .map((a) => a.id),
-    )
+    const valid = new Set(this.store.list("accounts").map((a) => a.id))
     const order = (saved?.order ?? []).filter((id, i, arr) => valid.has(id) && arr.indexOf(id) === i)
     return {
       enabled: saved?.enabled ?? true,
       order,
       autoResume: saved?.autoResume ?? true,
       includeFiles: saved?.includeFiles ?? false,
+      agentMode: saved?.agentMode ?? ("auto" as const),
+      effort: saved?.effort ?? ("" as const),
+      webSearch: saved?.webSearch ?? true,
+      inheritHostConfig: saved?.inheritHostConfig ?? true,
+      models: saved?.models ?? {},
     }
   }
   private createSession(previous?: Session) {

@@ -1,20 +1,29 @@
 import test, { type TestContext } from "node:test"
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { tmpdir } from "node:os"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { setTimeout as sleep } from "node:timers/promises"
 import { Stop } from "../src/core/agents.ts"
 import { Runtime } from "../src/core/runtime.ts"
+import { discoverWorkspaceCapabilities } from "../src/desktop/capabilities.ts"
 import { CloudProfiles } from "../src/desktop/cloud.ts"
 import {
   ClaudeCliAdapter,
+  CommandCodeCliAdapter,
   GeminiCliAdapter,
   SessionExpiredError,
+  isWindowsSystemCmd,
+  parseAgyStreamLine,
+  parseAgyUsageJson,
   parseClaudeAuthStatus,
   parseClaudeStreamLine,
+  parseCommandCodeStatus,
+  parseCommandCodeStreamLine,
   parseGeminiStreamLine,
   type ProviderAdapter,
+  type ProviderToolEvent,
   type ProviderTurnOptions,
   type ProviderTurnResult,
 } from "../src/desktop/cli.ts"
@@ -24,6 +33,7 @@ import {
   buildHandoffPrompt,
   classifyProviderError,
   parseResetTime,
+  readGitWorkspaceState,
 } from "../src/desktop/failover.ts"
 import { ProviderRouter } from "../src/desktop/router.ts"
 import type { WebAccount } from "../src/shared/cloud.ts"
@@ -828,3 +838,521 @@ test("includeFiles respects opt-in setting and buildWebHandoff redacts secrets",
   await profiles.handoffWeb(sessionId, claudeAcc.id, handoffText)
   assert.equal(clipboard(), handoffText)
 })
+
+test("1:1 zero-overhead parity passes exact prompts on normal turns, enforces real cwd, clamps read-only folders, and tracks token usage", async (t: TestContext) => {
+  const folder = mkdtempSync(path.join(tmpdir(), "agentrick zero-overhead "))
+  const app = new Runtime(folder)
+  const { host } = makeHost()
+  const profiles = new CloudProfiles(app, host)
+  const sessionId = app.overview().selected
+  t.after(async () => {
+    await app.close()
+    rmSync(folder, { force: true, recursive: true, maxRetries: 5 })
+  })
+
+  const claudeAcc = profiles.add("claude", "Claude Native", "edge")
+  const observed: Array<{
+    prompt: string
+    cwd?: string
+    agentMode?: string
+    effort?: string
+    model?: string
+    sessionId?: string
+  }> = []
+
+  const claudeAdapter: ProviderAdapter = {
+    inspect: async () => ({ identity: "cl_nat", status: { signedIn: true, confirmed: true, reason: "" } }),
+    login: async () => ({ identity: "cl_nat", status: { signedIn: true, confirmed: true, reason: "" } }),
+    logout: async () => ({ signedIn: false, confirmed: false, reason: "" }),
+    turn: async (opts) => {
+      observed.push({
+        prompt: opts.prompt,
+        cwd: opts.cwd,
+        agentMode: opts.agentMode,
+        effort: opts.effort,
+        model: opts.model,
+        sessionId: opts.sessionId,
+      })
+      opts.onTool?.({ tool: "Read", summary: "sample.txt", status: "done" })
+      opts.onDelta("Fixed bug in sample.txt.")
+      return {
+        text: "Fixed bug in sample.txt.",
+        sessionId: "claude_native_1",
+        identity: "cl_nat",
+        usage: { input: 1200, cacheRead: 9600, output: 320 },
+      }
+    },
+  }
+
+  const router = new ProviderRouter(app, dummyCodex(app, folder), { claude: claudeAdapter })
+  app.engine.direct = router.direct
+  router.saveFailover({
+    enabled: true,
+    order: [claudeAcc.id],
+    autoResume: true,
+    includeFiles: false,
+    agentMode: "auto",
+    effort: "high",
+    webSearch: true,
+    inheritHostConfig: true,
+    models: { claude: "claude-sonnet-4-6" },
+  })
+  profiles.selectAutoSwitch(sessionId, true)
+
+  const overview = app.overview()
+  const projectRoot = app.store.get("resources", overview.resources[0].id).root
+
+  // Turn 0: exact raw prompt, real workspace cwd, 0 overhead chars
+  const run0 = app.send(sessionId, "Fix the parser bug in sample.txt")
+  const res0 = await waitRun(app, sessionId, run0)
+  assert.equal(res0.state, "complete")
+  assert.equal(observed[0].prompt, "Fix the parser bug in sample.txt")
+  assert.equal(observed[0].cwd, projectRoot)
+  assert.equal(observed[0].agentMode, "auto")
+  assert.equal(observed[0].effort, "high")
+  assert.equal(observed[0].model, "claude-sonnet-4-6")
+  assert.equal(res0.usage?.overheadChars, 0)
+  assert.equal(res0.usage?.input, 1200)
+  assert.equal(res0.usage?.cacheRead, 9600)
+  assert.ok(app.session(sessionId).events.some((e) => e.kind === "agent_tool" && e.body.tool === "Read"))
+
+  // Turn 1 (follow-up on same provider): native --resume, exact raw prompt, 0 overhead chars
+  const run1 = app.send(sessionId, "Now run the tests")
+  const res1 = await waitRun(app, sessionId, run1)
+  assert.equal(res1.state, "complete")
+  assert.equal(observed[1].prompt, "Now run the tests")
+  assert.equal(observed[1].sessionId, "claude_native_1")
+  assert.equal(res1.usage?.overheadChars, 0)
+
+  // Read-only registered folder automatically clamps write modes down to "plan"
+  const roDir = mkdtempSync(path.join(tmpdir(), "agentrick ro "))
+  t.after(() => rmSync(roDir, { force: true, recursive: true, maxRetries: 5 }))
+  const roRes = app.register(roDir, "읽기 전용 저장소", false)
+  app.configure_session(sessionId, roRes.id, [], overview.sessions[0].profiles)
+  const run2 = app.send(sessionId, "Analyze this repo")
+  await waitRun(app, sessionId, run2)
+  assert.equal(observed[2].agentMode, "plan")
+})
+
+test("native Claude tools, Antigravity (agy) CLI, and Command Code local CLI adapters work end-to-end", async (t: TestContext) => {
+  const folder = mkdtempSync(path.join(tmpdir(), "agentrick native-clis "))
+  const workspace = path.join(folder, "repo")
+  mkdirSync(workspace, { recursive: true })
+  const app = new Runtime(folder)
+  t.after(async () => {
+    await app.close()
+    rmSync(folder, { force: true, recursive: true, maxRetries: 5 })
+  })
+
+  // 1. ClaudeCliAdapter in native agent mode: NO --tools "", real cwd, parses tool_use + usage
+  const claudeAcc: WebAccount = {
+    id: "cccccccccccccccccccccccccccccccc",
+    provider: "claude",
+    name: "Claude Dev",
+    browser: "edge",
+    hostCli: true,
+  }
+  let claudeArgs: string[] = []
+  let claudeCwd = ""
+  const claudeTools: ProviderToolEvent[] = []
+  const claudeAdapter = new ClaudeCliAdapter(app.store, folder, {
+    findBinary: () => "/usr/bin/claude",
+    exec: async () => ({
+      code: 0,
+      stdout: JSON.stringify({
+        loggedIn: true,
+        authMethod: "claude.ai",
+        email: "coder@example.com",
+        subscriptionType: "max",
+      }),
+      stderr: "",
+    }),
+    stream: async (_bin, args, opts) => {
+      claudeArgs = args
+      claudeCwd = opts.cwd
+      opts.onLine(
+        JSON.stringify({
+          type: "system",
+          subtype: "init",
+          session_id: "cl_agent_1",
+          mcp_servers: [{ name: "github" }],
+        }),
+      )
+      opts.onLine(
+        JSON.stringify({
+          type: "assistant",
+          message: {
+            content: [{ type: "tool_use", name: "Edit", input: { file_path: "src/app.ts" } }],
+          },
+        }),
+      )
+      opts.onLine(
+        JSON.stringify({
+          type: "user",
+          message: { content: [{ type: "tool_result", is_error: false, content: "ok" }] },
+        }),
+      )
+      opts.onLine(
+        JSON.stringify({
+          type: "stream_event",
+          event: { type: "content_block_delta", delta: { type: "text_delta", text: "Edited src/app.ts." } },
+        }),
+      )
+      opts.onLine(
+        JSON.stringify({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          session_id: "cl_agent_1",
+          usage: { input_tokens: 500, cache_read_input_tokens: 4500, output_tokens: 150 },
+        }),
+      )
+      return { code: 0, stderr: "" }
+    },
+  })
+  const clInspected = await claudeAdapter.inspect(claudeAcc, AbortSignal.timeout(5000))
+  app.store.put("approvals", { id: claudeAcc.id, identity: clInspected.identity })
+  const clRes = await claudeAdapter.turn({
+    account: claudeAcc,
+    prompt: "Edit src/app.ts",
+    cwd: workspace,
+    agentMode: "auto",
+    effort: "high",
+    model: "claude-opus-4-6",
+    signal: AbortSignal.timeout(5000),
+    onDelta: () => {},
+    onTool: (ev) => claudeTools.push(ev),
+  })
+  assert.ok(!claudeArgs.includes("--tools"))
+  assert.ok(claudeArgs.includes("--permission-mode"))
+  assert.ok(claudeArgs.includes("auto"))
+  assert.ok(claudeArgs.includes("--effort"))
+  assert.ok(claudeArgs.includes("high"))
+  assert.ok(claudeArgs.includes("--model"))
+  assert.equal(claudeCwd, workspace)
+  assert.ok(claudeTools.some((t) => t.tool === "MCP" && t.summary.includes("github")))
+  assert.ok(claudeTools.some((t) => t.tool === "Edit" && t.summary.includes("src/app.ts")))
+  assert.equal(clRes.usage?.cacheRead, 4500)
+
+  // 2. Antigravity CLI (agy): agy usage --json, --mode auto, --conversation, step_update tools, exit code 3 quota
+  const agyUsage = parseAgyUsageJson(
+    JSON.stringify({
+      email: "user@gmail.com",
+      plan: "Google AI Ultra",
+      quotas: [{ model: "gemini-4", remainingPercent: 72, resetsAt: "2026-12-21T00:00:00Z" }],
+    }),
+    "agy_acc",
+  )
+  assert.ok(agyUsage)
+  assert.equal(agyUsage.status.cliFlavor, "agy")
+  assert.deepEqual(agyUsage.status.remaining, [72])
+
+  const agyStep = parseAgyStreamLine(
+    JSON.stringify({
+      event: "step_update",
+      step_update: {
+        conversation_id: "conv_99",
+        step_type: "tool",
+        state: "DONE",
+        tool_name: "run_command",
+        tool_info: { parameters: { CommandLine: "npm test" } },
+      },
+    }),
+  )
+  assert.equal(agyStep.kind, "tool")
+  if (agyStep.kind === "tool") {
+    assert.equal(agyStep.event.tool, "run_command")
+    assert.equal(agyStep.event.status, "done")
+  }
+
+  const geminiAcc: WebAccount = {
+    id: "dddddddddddddddddddddddddddddddd",
+    provider: "gemini",
+    name: "Antigravity CLI",
+    browser: "chrome",
+    hostCli: true,
+  }
+  let agyArgs: string[] = []
+  let agyQuotaMode = false
+  const agyAdapter = new GeminiCliAdapter(app.store, folder, {
+    findAgyBinary: () => "/usr/local/bin/agy",
+    findBinary: () => undefined,
+    exec: async (_bin, args) => {
+      if (args[0] === "usage") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            email: "pro@gmail.com",
+            plan: "Google AI Pro",
+            quotas: [{ remainingPercent: 80 }],
+          }),
+          stderr: "",
+        }
+      }
+      return { code: 0, stdout: "agy 1.5.29", stderr: "" }
+    },
+    stream: async (_bin, args, opts) => {
+      agyArgs = args
+      if (agyQuotaMode) return { code: 3, stderr: "quota reached" }
+      opts.onLine(JSON.stringify({ event: "init", conversation_id: "agy_conv_1" }))
+      opts.onLine(JSON.stringify({ event: "text_delta", delta: "Antigravity fixed it." }))
+      opts.onLine(
+        JSON.stringify({
+          event: "result",
+          status: "success",
+          conversation_id: "agy_conv_1",
+          usage: { input: 300, cache_read: 900, output: 110, thinking: 50 },
+        }),
+      )
+      return { code: 0, stderr: "" }
+    },
+  })
+  const agyInspected = await agyAdapter.inspect(geminiAcc, AbortSignal.timeout(5000))
+  assert.equal(agyInspected.status.cliFlavor, "agy")
+  app.store.put("approvals", { id: geminiAcc.id, identity: agyInspected.identity })
+  const agyRes = await agyAdapter.turn({
+    account: geminiAcc,
+    prompt: "Run checks",
+    cwd: workspace,
+    agentMode: "accept-edits",
+    effort: "medium",
+    sessionId: "agy_conv_0",
+    signal: AbortSignal.timeout(5000),
+    onDelta: () => {},
+  })
+  assert.ok(agyArgs.includes("--mode") && agyArgs.includes("accept-edits"))
+  assert.ok(agyArgs.includes("--conversation") && agyArgs.includes("agy_conv_0"))
+  assert.equal(agyRes.usage?.thinking, 50)
+
+  agyQuotaMode = true
+  await assert.rejects(
+    agyAdapter.turn({
+      account: geminiAcc,
+      prompt: "Hit quota",
+      cwd: workspace,
+      signal: AbortSignal.timeout(5000),
+      onDelta: () => {},
+    }),
+    (err: unknown) => err instanceof Stop && err.state === "quota",
+  )
+
+  // 3. Command Code local CLI (cmd / cmdc): Windows system cmd.exe guard, status, NDJSON stream
+  assert.equal(isWindowsSystemCmd("C:\\Windows\\System32\\cmd.exe"), true)
+  assert.equal(isWindowsSystemCmd("C:\\Users\\dev\\AppData\\Roaming\\npm\\cmdc.cmd"), false)
+
+  const cmdStatus = parseCommandCodeStatus("Authenticated\nUser: dev@example.com\nPlan: goat\nSource: oauth", "c1")
+  assert.equal(cmdStatus.status.signedIn, true)
+  assert.equal(cmdStatus.status.plan, "goat")
+
+  const cmdTool = parseCommandCodeStreamLine(
+    JSON.stringify({
+      type: "event",
+      event: { type: "tool_running", toolName: "read_file", description: "src/index.ts" },
+    }),
+  )
+  assert.equal(cmdTool.kind, "tool")
+
+  const cmdAcc: WebAccount = {
+    id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    provider: "command",
+    name: "Command Code 로컬",
+    browser: "edge",
+    hostCli: true,
+  }
+  let cmdArgs: string[] = []
+  const cmdTools: ProviderToolEvent[] = []
+  const cmdAdapter = new CommandCodeCliAdapter(app.store, folder, {
+    findBinary: () => "/usr/local/bin/cmd",
+    exec: async () => ({ code: 0, stdout: "User: open@example.com\nPlan: free\nSource: oauth", stderr: "" }),
+    stream: async (_bin, args, opts) => {
+      cmdArgs = args
+      opts.onLine(
+        JSON.stringify({
+          type: "event",
+          event: { type: "tool_running", toolName: "edit_file", description: "README.md" },
+        }),
+      )
+      opts.onLine(
+        JSON.stringify({
+          type: "result",
+          subtype: "success",
+          sessionId: "cmd_sess_7",
+          usage: { inputTokens: 400, outputTokens: 90 },
+          finalText: "DeepSeek updated README.md.",
+        }),
+      )
+      return { code: 0, stderr: "" }
+    },
+  })
+  const cmdInspected = await cmdAdapter.inspect(cmdAcc, AbortSignal.timeout(5000))
+  assert.equal(cmdInspected.status.signedIn, true)
+  app.store.put("approvals", { id: cmdAcc.id, identity: cmdInspected.identity })
+  const cmdRes = await cmdAdapter.turn({
+    account: cmdAcc,
+    prompt: "Update README",
+    cwd: workspace,
+    agentMode: "auto",
+    signal: AbortSignal.timeout(5000),
+    onDelta: () => {},
+    onTool: (ev) => cmdTools.push(ev),
+  })
+  assert.ok(cmdArgs.includes("--accept-edits"))
+  assert.ok(cmdArgs.includes("--output-format") && cmdArgs.includes("json"))
+  assert.equal(cmdRes.sessionId, "cmd_sess_7")
+  assert.equal(cmdRes.text, "DeepSeek updated README.md.")
+  assert.ok(cmdTools.some((t) => t.tool === "edit_file"))
+})
+
+test("Codex workspace-write + web_search + item events, git handoff state, and secret-free MCP discovery", async (t: TestContext) => {
+  const folder = mkdtempSync(path.join(tmpdir(), "agentrick caps "))
+  const workspace = path.join(folder, "project")
+  const fakeHome = path.join(folder, "home")
+  mkdirSync(workspace, { recursive: true })
+  mkdirSync(path.join(fakeHome, ".codex"), { recursive: true })
+  const app = new Runtime(folder)
+  const { host } = makeHost()
+  const profiles = new CloudProfiles(app, host)
+  t.after(async () => {
+    await app.close()
+    rmSync(folder, { force: true, recursive: true, maxRetries: 5 })
+  })
+
+  // 1. Codex asAdapter() passes workspaceWrite, cwd, web_search, effort, and streams tool items & usage
+  const codexAcc = profiles.add("codex", "Codex Agent", "edge")
+  let startParams: Record<string, unknown> = {}
+  let turnParams: Record<string, unknown> = {}
+  const codexTools: ProviderToolEvent[] = []
+  const factory = async (): Promise<Rpc> => {
+    let listener: Parameters<Rpc["listen"]>[0] = () => {}
+    return {
+      close: async () => {},
+      notice: async () => ({ threadId: "thread_ws_1", turn: { status: "completed" } }),
+      listen: (cb) => {
+        listener = cb
+      },
+      call: async (method, params) => {
+        if (method === "account/read") return { account: { email: "dev@openai.test", planType: "plus", type: "chatgpt" } }
+        if (method === "account/rateLimits/read") {
+          return {
+            accountId: "acc_1",
+            ordinaryUsageAllowed: true,
+            rateLimits: {
+              limitId: "codex",
+              planType: "plus",
+              credits: { balance: "0.00", hasCredits: false, unlimited: false },
+              primary: { resetsAt: Math.floor(Date.now() / 1000) + 3600, usedPercent: 10 },
+              secondary: null,
+            },
+          }
+        }
+        if (method === "thread/start") {
+          startParams = params as Record<string, unknown>
+          return { thread: { id: "thread_ws_1" } }
+        }
+        if (method === "turn/start") {
+          turnParams = params as Record<string, unknown>
+          listener({
+            method: "item/started",
+            params: {
+              threadId: "thread_ws_1",
+              item: { type: "commandExecution", command: "npm test" },
+            },
+          })
+          listener({
+            method: "item/completed",
+            params: {
+              threadId: "thread_ws_1",
+              item: { type: "webSearch", query: "node sqlite docs", status: "completed" },
+            },
+          })
+          listener({
+            method: "thread/tokenUsage/updated",
+            params: {
+              threadId: "thread_ws_1",
+              tokenUsage: {
+                last: { inputTokens: 800, cachedInputTokens: 600, outputTokens: 200, reasoningOutputTokens: 80 },
+              },
+            },
+          })
+          listener({
+            method: "item/agentMessage/delta",
+            params: { threadId: "thread_ws_1", delta: "Codex workspace reply." },
+          })
+          return {}
+        }
+        throw new Error(`unexpected ${method}`)
+      },
+    }
+  }
+  const subs = new Subscriptions(app.store, folder, factory, async () => {})
+  await subs.account(codexAcc.id, "confirm")
+  const codexRes = await subs.asAdapter().turn({
+    account: codexAcc,
+    prompt: "Run tests and search docs",
+    cwd: workspace,
+    agentMode: "auto",
+    effort: "high",
+    model: "gpt-5.3-codex",
+    webSearch: true,
+    signal: AbortSignal.timeout(5000),
+    onDelta: () => {},
+    onTool: (ev) => codexTools.push(ev),
+  })
+  assert.equal(startParams.sandbox, "workspace-write")
+  assert.equal(startParams.cwd, workspace)
+  assert.deepEqual(startParams.config, { web_search: true })
+  assert.equal(turnParams.effort, "high")
+  assert.equal((turnParams.sandboxPolicy as { type: string }).type, "workspaceWrite")
+  assert.ok(codexTools.some((t) => t.tool === "Bash" && t.summary.includes("npm test")))
+  assert.ok(codexTools.some((t) => t.tool === "WebSearch"))
+  assert.equal(codexRes.usage?.input, 800)
+  assert.equal(codexRes.usage?.cacheRead, 600)
+
+  // 2. Workspace capabilities discovers CLAUDE.md, AGENTS.md, and MCP server names WITHOUT leaking secrets
+  writeFileSync(path.join(workspace, "CLAUDE.md"), "# Claude instructions\n")
+  writeFileSync(path.join(workspace, "AGENTS.md"), "# Shared agent instructions\n")
+  writeFileSync(
+    path.join(workspace, ".mcp.json"),
+    JSON.stringify({
+      mcpServers: {
+        postgres: { command: "npx", env: { DATABASE_URL: "postgres://user:SUPER_SECRET_PW@host/db" } },
+      },
+    }),
+  )
+  writeFileSync(
+    path.join(fakeHome, ".codex", "config.toml"),
+    '[mcp_servers.github]\ncommand = "gh"\n[mcp_servers.github.env]\nGITHUB_TOKEN = "ghp_DO_NOT_LEAK_12345"\n',
+  )
+  const caps = discoverWorkspaceCapabilities(
+    workspace,
+    {
+      claude: { provider: "claude", running: false },
+      gemini: { provider: "gemini", running: false },
+    },
+    {
+      homeDir: fakeHome,
+      findBinary: (name) => (name === "claude" || name === "agy" ? `/usr/bin/${name}` : undefined),
+    },
+  )
+  assert.ok(caps.instructions.includes("CLAUDE.md"))
+  assert.ok(caps.instructions.includes("AGENTS.md"))
+  assert.ok(caps.mcpServers.some((s) => s.name === "postgres" && s.source === "workspace"))
+  assert.ok(caps.mcpServers.some((s) => s.name === "github" && s.source === "codex"))
+  assert.equal(caps.clis.gemini.flavor, "agy")
+  const serialized = JSON.stringify(caps)
+  assert.ok(!serialized.includes("SUPER_SECRET_PW"))
+  assert.ok(!serialized.includes("ghp_DO_NOT_LEAK_12345"))
+
+  // 3. readGitWorkspaceState returns "" on clean repo and compact summary on dirty repo
+  execFileSync("git", ["init"], { cwd: workspace, stdio: "ignore" })
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workspace, stdio: "ignore" })
+  execFileSync("git", ["config", "user.name", "Tester"], { cwd: workspace, stdio: "ignore" })
+  execFileSync("git", ["add", "."], { cwd: workspace, stdio: "ignore" })
+  execFileSync("git", ["commit", "-m", "init"], { cwd: workspace, stdio: "ignore" })
+  assert.equal(await readGitWorkspaceState(workspace), "")
+
+  writeFileSync(path.join(workspace, "CLAUDE.md"), "# Updated Claude instructions\n")
+  const dirtyState = await readGitWorkspaceState(workspace)
+  assert.ok(dirtyState.includes("CLAUDE.md"))
+})
+

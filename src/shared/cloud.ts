@@ -58,6 +58,17 @@ export interface WebAccount {
   hostCli?: boolean
 }
 export type AccountPage = "login" | "usage" | "docs"
+export type AgentMode = "auto" | "accept-edits" | "plan" | "full-auto" | "chat"
+export type ReasoningEffort = "" | "low" | "medium" | "high" | "max"
+export type RemoteProvider = "claude" | "gemini"
+export interface TokenUsage {
+  input?: number
+  cacheRead?: number
+  output?: number
+  thinking?: number
+  costUsd?: number
+  overheadChars?: number
+}
 export interface Subscription {
   signedIn: boolean
   plan?: string
@@ -70,6 +81,7 @@ export interface Subscription {
   checkedAt?: number
   cliInstalled?: boolean
   cliSource?: "bundled" | "system"
+  cliFlavor?: string
   authMethod?: string
   reason: string
   confirmed: boolean
@@ -79,12 +91,29 @@ export interface FailoverConfig {
   order: string[]
   autoResume: boolean
   includeFiles: boolean
+  agentMode?: AgentMode
+  effort?: ReasoningEffort
+  webSearch?: boolean
+  inheritHostConfig?: boolean
+  models?: Partial<Record<Provider, string>>
 }
 export interface AccountStatus extends Subscription {
   accountId: string
   provider: Provider
   name: string
   eligible: boolean
+}
+export interface RemoteControlState {
+  provider: RemoteProvider
+  running: boolean
+  url?: string
+  message?: string
+}
+export interface WorkspaceCapabilities {
+  instructions: string[]
+  mcpServers: { name: string; source: string }[]
+  clis: Record<Provider, { installed: boolean; flavor?: string; features: string[] }>
+  remoteControl: Record<RemoteProvider, RemoteControlState>
 }
 export type AccountAction = "status" | "login" | "logout" | "confirm" | "revoke" | "cancel"
 export interface CloudOperations {
@@ -113,6 +142,13 @@ export interface CloudOperations {
   detect_accounts: () => WebAccount[]
   clear_cooldown: (id: string) => void
   handoff_web: (session: string, account: string) => void
+  workspace_capabilities: (session: string) => WorkspaceCapabilities
+  remote_control: (
+    provider: RemoteProvider,
+    action: "start" | "stop" | "status",
+    session: string,
+  ) => RemoteControlState
+  open_cli_terminal: (session: string, accountId?: string) => string
 }
 
 export function isProvider(id: unknown): id is Provider {

@@ -228,7 +228,18 @@ function App() {
   }
   const commands: Record<string, [string, () => void]> = {
     "/login": ["계정 연결", () => openAccounts()],
-    "/auto": ["통합 자동 전환 설정", () => openAccounts("auto")],
+    "/auto": ["통합 자동 전환 및 에이전트 설정", () => openAccounts("auto")],
+    "/mode": ["에이전트 실행 모드 (자동·편집·계획·전체·대화)", () => openAccounts("auto")],
+    "/connect": ["Claude / Antigravity 원격 제어(Connect) · MCP", () => openAccounts("auto")],
+    "/terminal": [
+      "현재 프로젝트에서 네이티브 CLI 터미널 열기",
+      () => {
+        if (!sessionId) return
+        void attempt(async () => {
+          await call("open_cli_terminal", sessionId)
+        })
+      },
+    ],
     "/model": ["실행 프로필 선택", () => (account || autoSwitch ? openAccounts(autoSwitch ? "auto" : undefined) : setPanel("profiles"))],
     "/usage": ["사용량과 구독 정보", () => openAccounts(autoSwitch ? "auto" : undefined)],
     "/new": ["새 세션", () => void newSession()],
@@ -651,7 +662,7 @@ function App() {
                         <ArrowRightLeft />
                         {linkedAccounts.length ? (
                           <>
-                            {linkedAccounts.slice(0, 3).map((item) => (
+                            {linkedAccounts.slice(0, 4).map((item) => (
                               <ServiceMark key={item.id} provider={item.provider} />
                             ))}
                             <span>
@@ -665,17 +676,48 @@ function App() {
                         )}
                         <ChevronDown />
                       </button>
-                      {overview.failover.includeFiles && (
-                        <>
-                          <span className="divider" />
-                          <button title="인계할 작업 폴더와 파일" onClick={() => setPanel("files")}>
-                            <Folder />
-                            {folderName} ({session.files.length})
-                            <ChevronDown />
-                          </button>
-                        </>
-                      )}
+                      <span className="divider" />
+                      <button title="에이전트 작업 폴더 및 읽기/쓰기 권한" onClick={() => setPanel("files")}>
+                        <Folder />
+                        {folderName}
+                        {!resource?.write ? " (읽기 전용)" : ""}
+                        <ChevronDown />
+                      </button>
+                      <span className="divider" />
+                      <button
+                        title="실행 모드 · MCP · 원격 제어(Connect) 설정"
+                        onClick={() => openAccounts("auto")}
+                      >
+                        <Settings2 />
+                        {(() => {
+                          const mode = overview.failover.agentMode ?? "auto"
+                          if (!resource?.write && ["auto", "accept-edits", "full-auto"].includes(mode)) {
+                            return "계획 (읽기 전용)"
+                          }
+                          return (
+                            {
+                              auto: "자동 에이전트",
+                              "accept-edits": "편집 허용",
+                              plan: "계획·읽기",
+                              "full-auto": "전체 허용",
+                              chat: "텍스트만",
+                            }[mode] ?? "자동 에이전트"
+                          )
+                        })()}
+                      </button>
                       <span className="spacer" />
+                      {linkedAccounts.length > 0 && (
+                        <IconButton
+                          icon={Terminal}
+                          title="현재 프로젝트에서 네이티브 CLI 터미널 열기"
+                          disabled={busy}
+                          click={() =>
+                            void attempt(async () => {
+                              await call("open_cli_terminal", session.id)
+                            })
+                          }
+                        />
+                      )}
                     </>
                   ) : account ? (
                     <>

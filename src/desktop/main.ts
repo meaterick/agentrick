@@ -9,7 +9,7 @@ import { Runtime, dispatch } from "../core/runtime.ts"
 import { connectCodex, Subscriptions, runCodexCloud } from "./codex.ts"
 import { CloudProfiles, installedBrowsers, openBrowser } from "./cloud.ts"
 import { ProviderRouter } from "./router.ts"
-import type { AccountAction, AccountPage, Browser, FailoverConfig } from "../shared/cloud.ts"
+import type { AccountAction, AccountPage, Browser, FailoverConfig, RemoteProvider } from "../shared/cloud.ts"
 import { directory } from "../core/files.ts"
 import { parseGraph, validate } from "../shared/graph.ts"
 import { check, errorText } from "../shared/safety.ts"
@@ -119,6 +119,19 @@ async function request(local: Runtime, method: string, args: unknown[]) {
         String(args[1]),
         router.buildWebHandoff(String(args[0])),
       )
+    case "workspace_capabilities":
+      return router.workspaceCapabilities(String(args[0]))
+    case "remote_control":
+      return router.remoteControlAction(
+        args[0] as RemoteProvider,
+        args[1] as "start" | "stop" | "status",
+        String(args[2]),
+      )
+    case "open_cli_terminal":
+      return router.openCliTerminal(
+        String(args[0]),
+        typeof args[1] === "string" ? args[1] : undefined,
+      )
     case "browsers":
       return cloud.browsers()
     case "new_account":
@@ -194,6 +207,7 @@ async function openWindow() {
     runCodexCloud(executable),
   )
   router = new ProviderRouter(runtime, subscriptions, {
+    codexBinary: executable,
     defaultBrowser: () => cloud.browsers()[0] ?? "edge",
   })
   runtime.engine.direct = router.direct

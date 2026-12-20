@@ -1,3 +1,4 @@
+import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { Stop, type NativeSession } from "../core/agents.ts"
 import type { Engine, Job } from "../core/engine.ts"
@@ -8,36 +9,54 @@ import {
   providers,
   type AccountAction,
   type AccountStatus,
+  type AgentMode,
   type Browser,
   type FailoverConfig,
   type Provider,
+  type ReasoningEffort,
+  type RemoteControlState,
+  type RemoteProvider,
   type Subscription,
   type WebAccount,
+  type WorkspaceCapabilities,
 } from "../shared/cloud.ts"
 import { check, errorText } from "../shared/safety.ts"
 import {
+  discoverWorkspaceCapabilities,
+  openNativeCliTerminal,
+  RemoteControlManager,
+} from "./capabilities.ts"
+import {
   ClaudeCliAdapter,
+  CommandCodeCliAdapter,
   GeminiCliAdapter,
   SessionExpiredError,
   type ProviderAdapter,
 } from "./cli.ts"
 import type { Subscriptions } from "./codex.ts"
 import {
+  AGENT_RESEED_HISTORY_CAP,
   buildHandoffPrompt,
   classifyProviderError,
   DEFAULT_QUOTA_COOLDOWN_SEC,
   extractTranscript,
   formatResetClock,
   parseResetTime,
+  readGitWorkspaceState,
+  RESEED_HISTORY_CAP,
   type FileSnapshot,
 } from "./failover.ts"
 
-const DIRECT_PROVIDERS = new Set<Provider>(["codex", "claude", "gemini"])
+const DIRECT_PROVIDERS = new Set<Provider>(["codex", "claude", "gemini", "command"])
+const AGENT_MODES = new Set<AgentMode>(["auto", "accept-edits", "plan", "full-auto", "chat"])
+const EFFORT_LEVELS = new Set<ReasoningEffort>(["", "low", "medium", "high", "max"])
 
 export interface RouterOptions {
   claude?: ProviderAdapter
   gemini?: ProviderAdapter
+  command?: ProviderAdapter
   codexAdapter?: ProviderAdapter
+  codexBinary?: string
   defaultBrowser?: () => Browser
   retryDelayMs?: number
 }
@@ -47,16 +66,20 @@ export class ProviderRouter {
   private codex: Subscriptions
   private adapters: Partial<Record<Provider, ProviderAdapter>>
   private active = new Map<string, AbortController>()
+  private remoteControl = new RemoteControlManager()
+  private codexBinary?: string
   private defaultBrowser: () => Browser
   private retryDelayMs: number
 
   constructor(runtime: Runtime, codex: Subscriptions, opts?: RouterOptions) {
     this.runtime = runtime
     this.codex = codex
+    this.codexBinary = opts?.codexBinary
     this.adapters = {
       codex: opts?.codexAdapter ?? codex.asAdapter(),
       claude: opts?.claude ?? new ClaudeCliAdapter(runtime.store, runtime.data),
       gemini: opts?.gemini ?? new GeminiCliAdapter(runtime.store, runtime.data),
+      command: opts?.command ?? new CommandCodeCliAdapter(runtime.store, runtime.data),
     }
     this.defaultBrowser = opts?.defaultBrowser ?? (() => "edge")
     this.retryDelayMs = opts?.retryDelayMs ?? 300
@@ -93,11 +116,39 @@ export class ProviderRouter {
       seen.add(id)
       order.push(id)
     }
+    const prev = this.getFailover()
+    const agentMode: AgentMode =
+      input.agentMode !== undefined ? input.agentMode : (prev.agentMode ?? "auto")
+    check(AGENT_MODES.has(agentMode), "실행 모드를 확인하세요.")
+    const effort: ReasoningEffort = input.effort !== undefined ? input.effort : (prev.effort ?? "")
+    check(EFFORT_LEVELS.has(effort), "추론 강도를 확인하세요.")
+    const webSearch = input.webSearch !== undefined ? Boolean(input.webSearch) : (prev.webSearch ?? true)
+    const inheritHostConfig =
+      input.inheritHostConfig !== undefined
+        ? Boolean(input.inheritHostConfig)
+        : (prev.inheritHostConfig ?? true)
+
+    const models: Partial<Record<Provider, string>> = {}
+    const rawModels = input.models ?? prev.models ?? {}
+    for (const key of DIRECT_PROVIDERS) {
+      const value = rawModels[key]
+      if (typeof value === "string" && value.trim()) {
+        const trimmed = value.trim()
+        check(/^[a-zA-Z0-9._:/-]{1,120}$/.test(trimmed), `${providers[key].name} 모델 이름을 확인하세요.`)
+        models[key] = trimmed
+      }
+    }
+
     const config: FailoverConfig = {
       enabled: input.enabled,
       order,
       autoResume: input.autoResume,
       includeFiles: input.includeFiles,
+      agentMode,
+      effort,
+      webSearch,
+      inheritHostConfig,
+      models,
     }
     this.store.put("failover", { id: "default", ...config })
     this.runtime.engine.syncAutoResume()
@@ -247,8 +298,8 @@ export class ProviderRouter {
       }
     }
 
-    // 2. Detect host-installed Claude Code CLI and Gemini CLI logins.
-    for (const provider of ["claude", "gemini"] as const) {
+    // 2. Detect host-installed Claude Code, Antigravity/Gemini, and Command Code local CLIs.
+    for (const provider of ["claude", "gemini", "command"] as const) {
       const adapter = this.adapters[provider]
       if (!adapter?.detectHost) continue
       const detected = await adapter.detectHost(signal).catch(() => null)
@@ -259,9 +310,10 @@ export class ProviderRouter {
         this.ensureLinked(existingHost.id)
         continue
       }
-      const baseName = `${providers[provider].name} (로컬 CLI)`
+      const flavorTag = detected.status.cliFlavor === "agy" ? "Antigravity" : providers[provider].name
+      const baseName = `${flavorTag} (로컬 CLI)`
       const nameTaken = existing.some((a) => a.provider === provider && a.name.toLowerCase() === baseName.toLowerCase())
-      const name = nameTaken ? `${providers[provider].name} CLI ${existing.length + 1}` : baseName
+      const name = nameTaken ? `${flavorTag} CLI ${existing.length + 1}` : baseName
       const account: WebAccount = { id: uid(), provider, name, browser, hostCli: true }
       this.store.put("accounts", account)
       this.saveQuota(account.id, detected.status, detected.identity)
@@ -325,6 +377,51 @@ export class ProviderRouter {
     })
   }
 
+  workspaceCapabilities(sessionId: string): WorkspaceCapabilities {
+    const session = this.store.find("sessions", sessionId)
+    const folder = session ? this.store.find("resources", session.resource) : undefined
+    return discoverWorkspaceCapabilities(folder?.root, this.remoteControl.allStates())
+  }
+
+  async remoteControlAction(
+    provider: RemoteProvider,
+    action: "start" | "stop" | "status",
+    sessionId: string,
+  ): Promise<RemoteControlState> {
+    check(provider === "claude" || provider === "gemini", "원격 제어를 지원하지 않는 서비스입니다.")
+    if (action === "status") return this.remoteControl.status(provider)
+    if (action === "stop") return this.remoteControl.stop(provider)
+    const session = this.store.get("sessions", sessionId)
+    const folder = this.store.get("resources", session.resource)
+    return this.remoteControl.start(provider, folder.root)
+  }
+
+  openCliTerminal(sessionId: string, accountId?: string): string {
+    const session = this.store.get("sessions", sessionId)
+    const folder = this.store.get("resources", session.resource)
+    const config = this.getFailover()
+    const targetId = accountId || session.activeAccount || session.cloudAccount || config.order[0]
+    check(targetId, "연결된 계정이 없습니다. 먼저 계정을 등록하세요.")
+    const account = this.store.get("accounts", targetId)
+    check(DIRECT_PROVIDERS.has(account.provider), "이 서비스는 로컬 CLI 터미널을 지원하지 않습니다.")
+    let nativeSessionId: string | undefined
+    for (const past of this.store.runs(sessionId)) {
+      const bound = past.steps.message?.cursor?.sessions?.[account.id]?.id
+      if (bound) {
+        nativeSessionId = bound
+        break
+      }
+      if (past.subscription === account.id && past.steps.message?.cursor?.thread) {
+        nativeSessionId = past.steps.message.cursor.thread
+        break
+      }
+    }
+    return openNativeCliTerminal(account.provider, folder.root, nativeSessionId, {
+      codexBinary: this.codexBinary,
+      codexHome: account.provider === "codex" ? path.join(this.runtime.data, "codex", account.id) : undefined,
+    })
+  }
+
   buildWebHandoff(sessionId: string): string {
     const events = this.store.transcript(sessionId, 0, 80)
     const turns = extractTranscript(events)
@@ -345,6 +442,7 @@ export class ProviderRouter {
 
   close() {
     for (const controller of this.active.values()) controller.abort(new Stop("paused", "앱 종료"))
+    this.remoteControl.close()
     this.codex.close()
   }
 
@@ -373,6 +471,15 @@ export class ProviderRouter {
       .filter((a): a is WebAccount => !!a && DIRECT_PROVIDERS.has(a.provider))
     check(accounts.length > 0, "자동 전환에 연동된 계정이 없습니다. 계정 및 클라우드에서 계정을 연결하세요.")
 
+    const folder = job.resources.session
+    const workspaceRoot = folder?.root
+    const requestedMode: AgentMode = config.agentMode ?? "auto"
+    const effectiveMode: AgentMode =
+      folder && !folder.write && (requestedMode === "auto" || requestedMode === "accept-edits" || requestedMode === "full-auto")
+        ? "plan"
+        : requestedMode
+    const isAgentMode = effectiveMode !== "chat"
+
     const cursor = job.steps.message.cursor
     cursor.sessions ??= {}
     const exhaustedGroups = new Set<string>()
@@ -386,6 +493,12 @@ export class ProviderRouter {
 
     const fullTranscript = extractTranscript(this.store.transcript(job.session, 0, 80), job.id)
     const workspaceFiles = this.readWorkspaceFiles(job)
+    let gitStateCache: string | undefined
+    const getGitState = async () => {
+      if (!isAgentMode || !workspaceRoot) return ""
+      if (gitStateCache === undefined) gitStateCache = await readGitWorkspaceState(workspaceRoot)
+      return gitStateCache
+    }
 
     for (const account of accounts) {
       signal.throwIfAborted()
@@ -433,11 +546,20 @@ export class ProviderRouter {
         const deltaTurns = useNativeResume
           ? fullTranscript.filter((t) => t.seq > (savedSession!.lastSeq ?? 0))
           : []
+        // Zero-overhead 1:1 parity: normal Turn 0 or same-provider native resume sends raw prompt verbatim.
         const mode: "direct" | "delta" | "reseed" = useNativeResume
           ? deltaTurns.length > 0 || workspaceFiles.length > 0
             ? "delta"
             : "direct"
-          : "reseed"
+          : fullTranscript.length > 0 || !!partialText || workspaceFiles.length > 0
+            ? "reseed"
+            : "direct"
+
+        // Only inspect git state when actually switching providers so normal turns incur 0 overhead.
+        const workspaceState =
+          mode !== "direct" && (switchingFromOther || reseededAfterExpiry || !!partialText)
+            ? await getGitState()
+            : ""
 
         const handoff = buildHandoffPrompt({
           mode,
@@ -451,6 +573,8 @@ export class ProviderRouter {
               : undefined),
           toLabel: label,
           files: workspaceFiles,
+          workspaceState,
+          cap: isAgentMode ? AGENT_RESEED_HISTORY_CAP : RESEED_HISTORY_CAP,
         })
 
         if (retry === 0 && (switchingFromOther || reseededAfterExpiry) && (mode === "reseed" || mode === "delta")) {
@@ -464,9 +588,11 @@ export class ProviderRouter {
             to: label,
             mode,
             historyChars: handoff.historyChars,
+            overheadChars: handoff.overheadChars,
             truncated: handoff.truncated,
             includedFiles: handoff.includedFiles,
             hasPartial: !!partialText,
+            hasGitState: !!workspaceState,
           })
         }
 
@@ -478,6 +604,7 @@ export class ProviderRouter {
           accountId: account.id,
           accountName: account.name,
           retry,
+          agentMode: effectiveMode,
           state: "running",
         })
 
@@ -485,6 +612,12 @@ export class ProviderRouter {
           const result = await adapter.turn({
             account,
             prompt: handoff.text,
+            cwd: isAgentMode ? workspaceRoot : undefined,
+            agentMode: effectiveMode,
+            effort: config.effort,
+            model: config.models?.[account.provider],
+            webSearch: config.webSearch,
+            inheritHostConfig: config.inheritHostConfig,
             sessionId: useNativeResume ? savedSession!.id : undefined,
             expectedIdentity: useNativeResume ? savedSession!.identity : undefined,
             signal,
@@ -496,6 +629,17 @@ export class ProviderRouter {
                 accountName: account.name,
                 attempt: attemptId,
                 text: chunk,
+              })
+            },
+            onTool: (toolEvent) => {
+              event("agent_tool", {
+                profile: account.provider,
+                accountId: account.id,
+                accountName: account.name,
+                attempt: attemptId,
+                tool: toolEvent.tool,
+                summary: toolEvent.summary,
+                status: toolEvent.status,
               })
             },
             onSession: (sessionId, identity) => {
@@ -526,7 +670,7 @@ export class ProviderRouter {
             },
           })
 
-          // Success! Clear stale cooldown, persist native session & active account.
+          // Success! Clear stale cooldown, persist native session, usage telemetry & active account.
           this.store.remove("cooldowns", account.id)
           const nextSeq = this.store.latestSeq(job.session) + 1
           const resolvedSessionId = result.sessionId ?? (useNativeResume ? savedSession?.id : undefined)
@@ -541,6 +685,10 @@ export class ProviderRouter {
           delete cursor.partial
           job.activeAccount = account.id
           job.activeProvider = account.provider
+          job.usage = {
+            ...(result.usage ?? {}),
+            overheadChars: handoff.overheadChars,
+          }
           save()
 
           const session = this.store.find("sessions", job.session)

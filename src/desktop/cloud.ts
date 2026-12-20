@@ -108,7 +108,7 @@ export class CloudProfiles {
   }
   private profilePath(
     account: WebAccount,
-    kind: "browser-profiles" | "codex" | "claude" | "gemini" = "browser-profiles",
+    kind: "browser-profiles" | "codex" | "claude" | "gemini" | "command" = "browser-profiles",
   ) {
     // The app's data directory cannot be approved as a workflow resource.
     const parent = path.join(this.local.data, kind)
@@ -143,12 +143,20 @@ export class CloudProfiles {
   async remove(id: string) {
     const account = this.get(id)
     if (!(await this.host.confirmDelete(account.name))) return false
-    if (account.provider === "codex" || account.provider === "claude" || account.provider === "gemini") {
+    if (
+      account.provider === "codex" ||
+      account.provider === "claude" ||
+      account.provider === "gemini" ||
+      account.provider === "command"
+    ) {
       await this.host.disconnect?.(id).catch(() => {})
     }
     const folder = this.profilePath(account)
     const cli =
-      account.provider === "codex" || account.provider === "claude" || account.provider === "gemini"
+      account.provider === "codex" ||
+      account.provider === "claude" ||
+      account.provider === "gemini" ||
+      account.provider === "command"
         ? this.profilePath(account, account.provider)
         : null
     try {

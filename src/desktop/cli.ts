@@ -7,7 +7,7 @@ import { createInterface } from "node:readline"
 import { Stop } from "../core/agents.ts"
 import { directory } from "../core/files.ts"
 import type { Store } from "../core/store.ts"
-import type { Subscription, WebAccount } from "../shared/cloud.ts"
+import type { AgentMode, ReasoningEffort, Subscription, TokenUsage, WebAccount } from "../shared/cloud.ts"
 import { check, redact } from "../shared/safety.ts"
 import { classifyProviderError, DEFAULT_QUOTA_COOLDOWN_SEC, parseResetTime } from "./failover.ts"
 
@@ -23,13 +23,26 @@ export interface ProviderRateUpdate {
   identity?: string
 }
 
+export interface ProviderToolEvent {
+  tool: string
+  summary: string
+  status: "running" | "done" | "error"
+}
+
 export interface ProviderTurnOptions {
   account: WebAccount
   prompt: string
+  cwd?: string
+  agentMode?: AgentMode
+  effort?: ReasoningEffort
+  model?: string
+  webSearch?: boolean
+  inheritHostConfig?: boolean
   sessionId?: string
   expectedIdentity?: string
   signal: AbortSignal
   onDelta: (text: string) => void
+  onTool?: (event: ProviderToolEvent) => void
   onSession?: (sessionId: string, identity?: string) => void
   onRateLimit?: (update: ProviderRateUpdate) => void
 }
@@ -38,6 +51,7 @@ export interface ProviderTurnResult {
   text: string
   sessionId?: string
   identity?: string
+  usage?: TokenUsage
 }
 
 export interface ProviderAdapter {
@@ -99,31 +113,49 @@ function isFile(candidate: string) {
   }
 }
 
-export function findCliBinary(name: "claude" | "gemini"): string | undefined {
+export function isWindowsSystemCmd(candidate: string) {
+  return /[\\/](?:system32|syswow64)[\\/]cmd(?:\.(?:exe|com|bat|cmd))?$/i.test(candidate)
+}
+
+export function findCliBinary(name: "claude" | "agy" | "gemini" | "command"): string | undefined {
   const win = process.platform === "win32"
   const exts = win ? [".exe", ".cmd", ".bat", ""] : [""]
   const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)
   const home = os.homedir()
+  const names =
+    name === "command"
+      ? win
+        ? ["cmdc", "commandcode", "command-code"]
+        : ["cmd", "cmdc", "commandcode", "command-code"]
+      : name === "agy"
+        ? ["agy", "antigravity"]
+        : [name]
+
   const extraDirs = win
     ? [
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", name),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "claude-code"),
+        process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "antigravity"),
+        process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "antigravity", "bin"),
         process.env.APPDATA && path.join(process.env.APPDATA, "npm"),
         path.join(home, ".local", "bin"),
       ].filter((v): v is string => !!v)
     : [path.join(home, ".local", "bin"), "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"]
 
   for (const dir of [...pathDirs, ...extraDirs]) {
-    for (const ext of exts) {
-      const candidate = path.join(dir, name + ext)
-      if (isFile(candidate)) return candidate
+    for (const binName of names) {
+      for (const ext of exts) {
+        const candidate = path.join(dir, binName + ext)
+        if (name === "command" && isWindowsSystemCmd(candidate)) continue
+        if (isFile(candidate)) return candidate
+      }
     }
   }
   return undefined
 }
 
 // Resolve npm .cmd shims on Windows into direct node invocations so shell: false always works safely.
-function resolveSpawnTarget(binary: string, args: string[]): { command: string; args: string[] } {
+export function resolveSpawnTarget(binary: string, args: string[]): { command: string; args: string[] } {
   if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(binary)) {
     try {
       const text = readFileSync(binary, "utf8")
@@ -142,6 +174,7 @@ function resolveSpawnTarget(binary: string, args: string[]): { command: string; 
 const SAFE_ENV_KEYS = [
   "SYSTEMROOT",
   "WINDIR",
+  "COMSPEC",
   "PATH",
   "PATHEXT",
   "TEMP",
@@ -151,14 +184,19 @@ const SAFE_ENV_KEYS = [
   "LOCALAPPDATA",
   "APPDATA",
   "LANG",
+  "LC_ALL",
+  "SHELL",
+  "TERM",
+  "SSH_AUTH_SOCK",
   "DBUS_SESSION_BUS_ADDRESS",
   "XDG_RUNTIME_DIR",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
 ] as const
 
-export function claudeEnv(configDir?: string) {
-  const env: NodeJS.ProcessEnv = {
-    CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1",
-  }
+export function claudeEnv(configDir?: string, disableGitInstructions = false) {
+  const env: NodeJS.ProcessEnv = {}
+  if (disableGitInstructions) env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS = "1"
   for (const key of SAFE_ENV_KEYS) {
     if (process.env[key]) env[key] = process.env[key]
   }
@@ -183,6 +221,17 @@ export function geminiEnv(homeDir?: string, inheritAuthEnv = false) {
     ]) {
       if (process.env[key]) env[key] = process.env[key]
     }
+  }
+  return env
+}
+
+export function commandCodeEnv(inheritAuthEnv = false) {
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of SAFE_ENV_KEYS) {
+    if (process.env[key]) env[key] = process.env[key]
+  }
+  if (inheritAuthEnv && process.env.COMMAND_CODE_API_KEY) {
+    env.COMMAND_CODE_API_KEY = process.env.COMMAND_CODE_API_KEY
   }
   return env
 }
@@ -343,10 +392,70 @@ export function parseClaudeAuthStatus(stdout: string, accountId: string) {
   }
 }
 
+function summarizeToolInput(input: unknown): string {
+  if (!input) return ""
+  if (typeof input === "string") return redact(input.replace(/\s+/g, " ").trim()).slice(0, 120)
+  if (typeof input === "object") {
+    const obj = input as Record<string, unknown>
+    for (const key of [
+      "file_path",
+      "path",
+      "AbsolutePath",
+      "TargetFile",
+      "command",
+      "CommandLine",
+      "pattern",
+      "query",
+      "url",
+      "description",
+      "name",
+    ]) {
+      if (typeof obj[key] === "string" && obj[key].trim()) {
+        return redact(obj[key].replace(/\s+/g, " ").trim()).slice(0, 120)
+      }
+    }
+  }
+  return ""
+}
+
+function parseTokenUsage(raw: unknown, costUsd?: number): TokenUsage | undefined {
+  if (!raw || typeof raw !== "object") return costUsd != null ? { costUsd } : undefined
+  const u = raw as Record<string, unknown>
+  const num = (...keys: string[]) => {
+    for (const key of keys) {
+      if (typeof u[key] === "number" && Number.isFinite(u[key])) return u[key]
+    }
+    return undefined
+  }
+  const input = num("input_tokens", "inputTokens", "input", "uncached_input", "prompt_tokens", "promptTokenCount")
+  const cacheRead = num(
+    "cache_read_input_tokens",
+    "cacheReadInputTokens",
+    "cache_read",
+    "cacheRead",
+    "cached_tokens",
+    "cachedTokens",
+    "cached",
+    "cachedContentTokenCount",
+  )
+  const output = num("output_tokens", "outputTokens", "output", "completion_tokens", "candidatesTokenCount")
+  const thinking = num("thinking_tokens", "thinkingTokens", "thinking", "thoughtsTokenCount")
+  const cost = typeof costUsd === "number" && Number.isFinite(costUsd) ? costUsd : num("total_cost_usd", "costUsd")
+  if (input == null && cacheRead == null && output == null && thinking == null && cost == null) return undefined
+  return {
+    ...(input != null ? { input } : {}),
+    ...(cacheRead != null ? { cacheRead } : {}),
+    ...(output != null ? { output } : {}),
+    ...(thinking != null ? { thinking } : {}),
+    ...(cost != null ? { costUsd: cost } : {}),
+  }
+}
+
 export type ParsedClaudeEvent =
-  | { kind: "init"; sessionId: string }
+  | { kind: "init"; sessionId: string; mcpServers?: string[] }
   | { kind: "delta"; text: string }
-  | { kind: "assistant"; text: string }
+  | { kind: "assistant"; text: string; tools?: ProviderToolEvent[] }
+  | { kind: "tool"; event: ProviderToolEvent }
   | {
       kind: "rate_limit"
       status: string
@@ -355,7 +464,7 @@ export type ParsedClaudeEvent =
       remaining?: number
       isUsingOverage?: boolean
     }
-  | { kind: "result"; sessionId?: string; isError: boolean; text: string }
+  | { kind: "result"; sessionId?: string; isError: boolean; text: string; usage?: TokenUsage }
   | { kind: "error"; message: string }
   | { kind: "ignore" }
 
@@ -370,7 +479,20 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeEvent {
   }
   const type = typeof msg.type === "string" ? msg.type : ""
   if (type === "system" && msg.subtype === "init" && typeof msg.session_id === "string") {
-    return { kind: "init", sessionId: msg.session_id }
+    const servers = Array.isArray(msg.mcp_servers)
+      ? msg.mcp_servers
+          .map((s) =>
+            typeof s === "string"
+              ? s
+              : s && typeof s === "object" && typeof (s as { name?: unknown }).name === "string"
+                ? (s as { name: string }).name
+                : "",
+          )
+          .filter(Boolean)
+      : []
+    return servers.length
+      ? { kind: "init", sessionId: msg.session_id, mcpServers: servers }
+      : { kind: "init", sessionId: msg.session_id }
   }
   if (type === "stream_event" && msg.event && typeof msg.event === "object") {
     const ev = msg.event as Record<string, unknown>
@@ -386,10 +508,48 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeEvent {
     const content = (msg.message as { content?: unknown }).content
     if (Array.isArray(content)) {
       const text = content
-        .filter((b): b is { type: string; text: string } => !!b && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: unknown }).text === "string")
+        .filter(
+          (b): b is { type: string; text: string } =>
+            !!b && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: unknown }).text === "string",
+        )
         .map((b) => b.text)
         .join("")
-      if (text) return { kind: "assistant", text }
+      const tools: ProviderToolEvent[] = content
+        .filter(
+          (b): b is { type: string; name: string; input?: unknown } =>
+            !!b &&
+            typeof b === "object" &&
+            (b as { type?: string }).type === "tool_use" &&
+            typeof (b as { name?: unknown }).name === "string",
+        )
+        .map((b) => ({
+          tool: b.name,
+          summary: summarizeToolInput(b.input),
+          status: "running" as const,
+        }))
+      if (text || tools.length) {
+        return tools.length ? { kind: "assistant", text, tools } : { kind: "assistant", text }
+      }
+    }
+    return { kind: "ignore" }
+  }
+  if (type === "user" && msg.message && typeof msg.message === "object") {
+    const content = (msg.message as { content?: unknown }).content
+    if (Array.isArray(content)) {
+      const tr = content.find(
+        (b): b is { type: string; is_error?: boolean; content?: unknown } =>
+          !!b && typeof b === "object" && (b as { type?: string }).type === "tool_result",
+      )
+      if (tr) {
+        return {
+          kind: "tool",
+          event: {
+            tool: "tool_result",
+            summary: tr.is_error ? summarizeToolInput(tr.content) || "도구 실행 오류" : "완료",
+            status: tr.is_error ? "error" : "done",
+          },
+        }
+      }
     }
     return { kind: "ignore" }
   }
@@ -424,7 +584,11 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeEvent {
     const isError = msg.is_error === true || subtype.startsWith("error")
     const errors = Array.isArray(msg.errors) ? msg.errors.map(String).join("; ") : ""
     const text = typeof msg.result === "string" ? msg.result : errors
-    return { kind: "result", sessionId, isError, text }
+    const costUsd = typeof msg.total_cost_usd === "number" ? msg.total_cost_usd : undefined
+    const usage = parseTokenUsage(msg.usage, costUsd)
+    return usage
+      ? { kind: "result", sessionId, isError, text, usage }
+      : { kind: "result", sessionId, isError, text }
   }
   if (type === "error") {
     const errObj = msg.error && typeof msg.error === "object" ? (msg.error as Record<string, unknown>) : msg
@@ -442,7 +606,8 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeEvent {
 export type ParsedGeminiEvent =
   | { kind: "init"; sessionId: string; model?: string }
   | { kind: "delta"; text: string }
-  | { kind: "result"; isError: boolean; text: string }
+  | { kind: "tool"; event: ProviderToolEvent }
+  | { kind: "result"; sessionId?: string; isError: boolean; text: string; usage?: TokenUsage }
   | { kind: "error"; message: string }
   | { kind: "ignore" }
 
@@ -466,6 +631,27 @@ export function parseGeminiStreamLine(line: string): ParsedGeminiEvent {
   if (type === "message" && msg.role === "assistant" && typeof msg.content === "string") {
     return { kind: "delta", text: msg.content }
   }
+  if (type === "tool_use" && typeof msg.tool_name === "string") {
+    return {
+      kind: "tool",
+      event: {
+        tool: msg.tool_name,
+        summary: summarizeToolInput(msg.parameters ?? msg.args),
+        status: "running",
+      },
+    }
+  }
+  if (type === "tool_result") {
+    const isErr = msg.status === "error" || msg.is_error === true
+    return {
+      kind: "tool",
+      event: {
+        tool: typeof msg.tool_name === "string" ? msg.tool_name : "tool_result",
+        summary: isErr ? summarizeToolInput(msg.output ?? msg.error) || "오류" : "완료",
+        status: isErr ? "error" : "done",
+      },
+    }
+  }
   if (type === "result") {
     const status = typeof msg.status === "string" ? msg.status : "success"
     const isError = status !== "success" && status !== "ok"
@@ -475,7 +661,8 @@ export function parseGeminiStreamLine(line: string): ParsedGeminiEvent {
         : typeof msg.error === "string"
           ? msg.error
           : ""
-    return { kind: "result", isError, text }
+    const usage = parseTokenUsage(msg.stats ?? msg.usage)
+    return usage ? { kind: "result", isError, text, usage } : { kind: "result", isError, text }
   }
   if (type === "error") {
     const message =
@@ -485,6 +672,267 @@ export function parseGeminiStreamLine(line: string): ParsedGeminiEvent {
           ? String((msg.error as { message: string }).message)
           : "Gemini CLI 실행 오류"
     return { kind: "error", message }
+  }
+  return { kind: "ignore" }
+}
+
+export function parseAgyUsageJson(stdout: string, accountId: string) {
+  let raw: Record<string, unknown>
+  try {
+    raw = JSON.parse(stdout.trim()) as Record<string, unknown>
+  } catch {
+    return null
+  }
+  const email = typeof raw.email === "string" ? raw.email : typeof raw.account === "string" ? raw.account : ""
+  const plan =
+    typeof raw.plan === "string"
+      ? raw.plan
+      : typeof raw.tier === "string"
+        ? raw.tier
+        : "Antigravity"
+  const quotasRaw = Array.isArray(raw.quotas)
+    ? raw.quotas
+    : Array.isArray(raw.models)
+      ? raw.models
+      : []
+  const remaining: number[] = []
+  const resets: number[] = []
+  const durations: (number | null)[] = []
+  for (const item of quotasRaw) {
+    if (!item || typeof item !== "object") continue
+    const q = item as Record<string, unknown>
+    let pct: number | undefined
+    if (typeof q.remainingPercent === "number") pct = q.remainingPercent
+    else if (typeof q.remaining_percent === "number") pct = q.remaining_percent
+    else if (typeof q.remainingFraction === "number") pct = Math.round(q.remainingFraction * 100)
+    else if (typeof q.usedPercent === "number") pct = 100 - q.usedPercent
+    else if (typeof q.used_percent === "number") pct = 100 - q.used_percent
+    if (pct == null || !Number.isFinite(pct)) continue
+    remaining.push(Math.max(0, Math.min(100, Math.round(pct))))
+    let resetSec = 0
+    const rawReset = q.resetsAt ?? q.resets_at ?? q.resetTime ?? q.reset_time
+    if (typeof rawReset === "number") resetSec = rawReset > 1e11 ? Math.floor(rawReset / 1000) : rawReset
+    else if (typeof rawReset === "string") {
+      const parsed = Date.parse(rawReset)
+      if (Number.isFinite(parsed)) resetSec = Math.floor(parsed / 1000)
+    }
+    resets.push(resetSec)
+    durations.push(typeof q.windowMinutes === "number" ? q.windowMinutes : null)
+    if (remaining.length >= 2) break
+  }
+  const masked = email ? email.replace(/^(.).+@/, "$1•••@") : "Antigravity CLI (agy)"
+  const identity = createHash("sha256")
+    .update(["agy", email || accountId, plan].join("\0"))
+    .digest("hex")
+  return {
+    identity,
+    status: {
+      signedIn: true,
+      label: masked,
+      plan,
+      authMethod: "antigravity",
+      cliInstalled: true,
+      cliSource: "system" as const,
+      cliFlavor: "agy",
+      ...(remaining.length ? { remaining, resets, durations } : {}),
+      confirmed: false,
+      reason: "",
+    } as Subscription,
+  }
+}
+
+export function parseAgyStreamLine(line: string): ParsedGeminiEvent {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith("{")) return { kind: "ignore" }
+  let msg: Record<string, unknown>
+  try {
+    msg = JSON.parse(trimmed) as Record<string, unknown>
+  } catch {
+    return { kind: "ignore" }
+  }
+  const event = typeof msg.event === "string" ? msg.event : typeof msg.type === "string" ? msg.type : ""
+  const convId =
+    typeof msg.conversation_id === "string"
+      ? msg.conversation_id
+      : typeof msg.session_id === "string"
+        ? msg.session_id
+        : undefined
+  if (event === "init" && convId) {
+    return { kind: "init", sessionId: convId, model: typeof msg.model === "string" ? msg.model : undefined }
+  }
+  if (event === "step_update" && msg.step_update && typeof msg.step_update === "object") {
+    const step = msg.step_update as Record<string, unknown>
+    const stepConv = typeof step.conversation_id === "string" ? step.conversation_id : convId
+    const stepType = typeof step.step_type === "string" ? step.step_type : ""
+    const state = typeof step.state === "string" ? step.state : ""
+    if (stepType === "tool" && typeof step.tool_name === "string") {
+      const info = step.tool_info && typeof step.tool_info === "object" ? (step.tool_info as Record<string, unknown>) : {}
+      return {
+        kind: "tool",
+        event: {
+          tool: step.tool_name,
+          summary: summarizeToolInput(info.parameters ?? info.input ?? step.description),
+          status: state === "DONE" ? "done" : state === "ERROR" || state === "FAILED" ? "error" : "running",
+        },
+      }
+    }
+    if (typeof step.text === "string" && step.text) return { kind: "delta", text: step.text }
+    if (stepConv) return { kind: "init", sessionId: stepConv }
+    return { kind: "ignore" }
+  }
+  if (event === "text_delta" || event === "delta" || event === "message") {
+    const text =
+      typeof msg.delta === "string"
+        ? msg.delta
+        : typeof msg.text === "string"
+          ? msg.text
+          : typeof msg.content === "string"
+            ? msg.content
+            : ""
+    if (text) return { kind: "delta", text }
+  }
+  if (event === "result" || typeof msg.response === "string" || typeof msg.status === "string") {
+    const status = typeof msg.status === "string" ? msg.status : "success"
+    const isError =
+      msg.is_error === true || (status !== "success" && status !== "ok" && status !== "completed" && !!msg.error)
+    const errText =
+      typeof msg.error === "string"
+        ? msg.error
+        : msg.error && typeof msg.error === "object" && typeof (msg.error as { message?: unknown }).message === "string"
+          ? String((msg.error as { message: string }).message)
+          : ""
+    const text = isError ? errText || "Antigravity CLI 실행 오류" : typeof msg.response === "string" ? msg.response : ""
+    const usage = parseTokenUsage(msg.usage)
+    return {
+      kind: "result",
+      sessionId: convId,
+      isError,
+      text,
+      ...(usage ? { usage } : {}),
+    }
+  }
+  if (event === "error") {
+    const message =
+      typeof msg.message === "string"
+        ? msg.message
+        : typeof msg.error === "string"
+          ? msg.error
+          : "Antigravity CLI 실행 오류"
+    return { kind: "error", message }
+  }
+  return parseGeminiStreamLine(line)
+}
+
+export function parseCommandCodeStatus(stdout: string, accountId: string) {
+  const cleanOut = stdout.trim()
+  if (!cleanOut || /not (?:logged in|authenticated)|unauthenticated/i.test(cleanOut)) {
+    return {
+      identity: "",
+      status: {
+        signedIn: false,
+        cliInstalled: true,
+        cliSource: "system" as const,
+        cliFlavor: process.platform === "win32" ? "cmdc" : "cmd",
+        confirmed: false,
+        reason: "Command Code CLI 로그인이 필요합니다. (cmd login / cmdc login)",
+      } as Subscription,
+    }
+  }
+  const email = cleanOut.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0] ?? ""
+  const planMatch = cleanOut.match(/\bplan\s*[:=]\s*([^\r\n]+)/i)
+  const sourceMatch = cleanOut.match(/\bsource\s*[:=]\s*([^\r\n]+)/i)
+  const userMatch = cleanOut.match(/\b(?:user|account)\s*[:=]\s*([^\r\n]+)/i)
+  const plan = planMatch?.[1]?.trim() || "local-cli"
+  const authMethod = sourceMatch?.[1]?.trim() || "oauth"
+  const rawLabel = email || userMatch?.[1]?.trim() || "Command Code CLI"
+  const masked = email ? email.replace(/^(.).+@/, "$1•••@") : rawLabel
+  const identity = createHash("sha256")
+    .update(["command", email || rawLabel || accountId, plan].join("\0"))
+    .digest("hex")
+  return {
+    identity,
+    status: {
+      signedIn: true,
+      label: masked,
+      plan,
+      authMethod,
+      cliInstalled: true,
+      cliSource: "system" as const,
+      cliFlavor: process.platform === "win32" ? "cmdc" : "cmd",
+      confirmed: false,
+      reason: "",
+    } as Subscription,
+  }
+}
+
+export type ParsedCommandCodeEvent =
+  | { kind: "session"; sessionId: string }
+  | { kind: "delta"; text: string }
+  | { kind: "tool"; event: ProviderToolEvent }
+  | { kind: "result"; sessionId?: string; isError: boolean; text: string; usage?: TokenUsage }
+  | { kind: "ignore" }
+
+export function parseCommandCodeStreamLine(line: string): ParsedCommandCodeEvent {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith("{")) return { kind: "ignore" }
+  let msg: Record<string, unknown>
+  try {
+    msg = JSON.parse(trimmed) as Record<string, unknown>
+  } catch {
+    return { kind: "ignore" }
+  }
+  const type = typeof msg.type === "string" ? msg.type : ""
+  if (type === "event" && msg.event && typeof msg.event === "object") {
+    const ev = msg.event as Record<string, unknown>
+    const evType = typeof ev.type === "string" ? ev.type : ""
+    if (evType === "tool_running" || evType === "tool_call" || evType === "tool_start") {
+      return {
+        kind: "tool",
+        event: {
+          tool: typeof ev.toolName === "string" ? ev.toolName : "tool",
+          summary: summarizeToolInput(ev.description ?? ev.args ?? ev.input),
+          status: "running",
+        },
+      }
+    }
+    if (evType === "tool_done" || evType === "tool_completed" || evType === "tool_result") {
+      const isErr = ev.isError === true || ev.status === "error"
+      return {
+        kind: "tool",
+        event: {
+          tool: typeof ev.toolName === "string" ? ev.toolName : "tool",
+          summary: summarizeToolInput(ev.description ?? ev.error) || (isErr ? "오류" : "완료"),
+          status: isErr ? "error" : "done",
+        },
+      }
+    }
+    if (evType === "text_delta" || evType === "assistant_delta" || evType === "content_delta") {
+      const text = typeof ev.text === "string" ? ev.text : typeof ev.delta === "string" ? ev.delta : ""
+      if (text) return { kind: "delta", text }
+    }
+    if (typeof ev.sessionId === "string") return { kind: "session", sessionId: ev.sessionId }
+    return { kind: "ignore" }
+  }
+  if (type === "result") {
+    const subtype = typeof msg.subtype === "string" ? msg.subtype : "success"
+    const isError = subtype !== "success" && subtype !== "ok"
+    const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : undefined
+    const text =
+      typeof msg.finalText === "string"
+        ? msg.finalText
+        : typeof msg.error === "string"
+          ? msg.error
+          : typeof msg.message === "string"
+            ? msg.message
+            : ""
+    const usage = parseTokenUsage(msg.usage)
+    return {
+      kind: "result",
+      sessionId,
+      isError,
+      text,
+      ...(usage ? { usage } : {}),
+    }
   }
   return { kind: "ignore" }
 }
@@ -512,11 +960,15 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     this.stream = opts?.stream ?? defaultCliStreamExec
   }
 
-  private workDir(account: WebAccount) {
+  private workDir(account: WebAccount, workspaceCwd?: string, inheritHostConfig?: boolean) {
     const base = path.join(this.root, "claude", account.id)
     const chat = path.join(base, "chat")
     mkdirSync(chat, { recursive: true, mode: 0o700 })
-    return { configDir: account.hostCli ? undefined : directory(base), cwd: directory(chat) }
+    const useHost = account.hostCli || inheritHostConfig === true
+    return {
+      configDir: useHost ? undefined : directory(base),
+      cwd: workspaceCwd ? directory(workspaceCwd) : directory(chat),
+    }
   }
 
   async inspect(account: WebAccount, signal: AbortSignal): Promise<ProviderInspection> {
@@ -536,11 +988,12 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     // OpenClaw #170503: allow 10s for claude auth status --json so valid logins never time out.
     const res = await this.exec(binary, ["auth", "status", "--json"], {
       cwd,
-      env: claudeEnv(configDir),
+      env: claudeEnv(configDir, true),
       signal,
       timeout: 10000,
     })
     const parsed = parseClaudeAuthStatus(res.stdout, account.id)
+    parsed.status.cliFlavor = "claude"
     const confirmed =
       !!parsed.identity &&
       this.store.list("approvals").some((v) => v.id === account.id && v.identity === parsed.identity)
@@ -555,11 +1008,12 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     mkdirSync(probeDir, { recursive: true, mode: 0o700 })
     const res = await this.exec(binary, ["auth", "status", "--json"], {
       cwd: directory(probeDir),
-      env: claudeEnv(undefined),
+      env: claudeEnv(undefined, true),
       signal,
       timeout: 10000,
     })
     const parsed = parseClaudeAuthStatus(res.stdout, "host-claude")
+    parsed.status.cliFlavor = "claude"
     return parsed.status.signedIn && !parsed.status.reason ? parsed : null
   }
 
@@ -570,7 +1024,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     this.store.put("approvals", { id: account.id, identity: "" })
     const res = await this.exec(binary, ["auth", "login"], {
       cwd,
-      env: claudeEnv(configDir),
+      env: claudeEnv(configDir, true),
       signal,
       timeout: 180000,
     })
@@ -585,7 +1039,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       const { configDir, cwd } = this.workDir(account)
       await this.exec(binary, ["auth", "logout"], {
         cwd,
-        env: claudeEnv(configDir),
+        env: claudeEnv(configDir, true),
         signal,
         timeout: 15000,
       }).catch(() => {})
@@ -608,18 +1062,27 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     if (!status.confirmed) {
       throw new Stop("authentication", "Claude 사용량 설정(추가 크레딧 해제)을 확인한 뒤 연동하세요.")
     }
-    const { configDir, cwd } = this.workDir(options.account)
-    const args = [
-      "-p",
-      "--output-format",
-      "stream-json",
-      "--verbose",
-      "--include-partial-messages",
-      "--tools",
-      "",
-      "--permission-mode",
-      "default",
-    ]
+    const mode: AgentMode = options.agentMode ?? "auto"
+    const useWorkspace = mode !== "chat" && !!options.cwd
+    const { configDir, cwd } = this.workDir(
+      options.account,
+      useWorkspace ? options.cwd : undefined,
+      options.inheritHostConfig,
+    )
+    const args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+    if (mode === "chat") {
+      args.push("--tools", "", "--permission-mode", "default")
+    } else if (mode === "plan") {
+      args.push("--permission-mode", "plan")
+    } else if (mode === "accept-edits") {
+      args.push("--permission-mode", "acceptEdits")
+    } else if (mode === "full-auto") {
+      args.push("--permission-mode", "bypassPermissions")
+    } else {
+      args.push("--permission-mode", "auto")
+    }
+    if (options.model?.trim()) args.push("--model", options.model.trim())
+    if (options.effort) args.push("--effort", options.effort)
     if (options.sessionId) args.push("--resume", options.sessionId)
 
     const controller = new AbortController()
@@ -632,12 +1095,13 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     let sawAssistant = false
     let streamError = ""
     let rateReset: number | undefined
+    let usage: TokenUsage | undefined
     const redactor = createRedactingStream(options.onDelta)
 
     try {
       const { code, stderr } = await this.stream(binary, args, {
         cwd,
-        env: claudeEnv(configDir),
+        env: claudeEnv(configDir, mode === "chat"),
         signal: controller.signal,
         stdin: options.prompt,
         onLine: (line) => {
@@ -645,14 +1109,26 @@ export class ClaudeCliAdapter implements ProviderAdapter {
           if (ev.kind === "init") {
             sessionId = ev.sessionId
             options.onSession?.(ev.sessionId, identity)
+            if (ev.mcpServers?.length) {
+              options.onTool?.({
+                tool: "MCP",
+                summary: ev.mcpServers.slice(0, 6).join(", "),
+                status: "done",
+              })
+            }
           } else if (ev.kind === "delta") {
             sawDelta = true
             if (!redactor.push(ev.text)) controller.abort(new Stop("failure", "응답이 너무 깁니다."))
           } else if (ev.kind === "assistant") {
-            if (!sawDelta) {
+            if (ev.tools?.length) {
+              for (const toolEv of ev.tools) options.onTool?.(toolEv)
+            }
+            if (!sawDelta && ev.text) {
               sawAssistant = true
               if (!redactor.push(ev.text)) controller.abort(new Stop("failure", "응답이 너무 깁니다."))
             }
+          } else if (ev.kind === "tool") {
+            options.onTool?.(ev.event)
           } else if (ev.kind === "rate_limit") {
             if (ev.resetsAt) rateReset = ev.resetsAt
             options.onRateLimit?.({
@@ -683,6 +1159,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
               sessionId = ev.sessionId
               options.onSession?.(ev.sessionId, identity)
             }
+            if (ev.usage) usage = ev.usage
             if (ev.isError) streamError = ev.text || "Claude 실행 오류"
             else if (!sawDelta && !sawAssistant && ev.text) {
               redactor.push(ev.text)
@@ -707,7 +1184,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
         throw new Stop(kind, redact(combinedError).slice(0, 500), resetAt)
       }
       check(text, "Claude 응답 내용이 없습니다.")
-      return { text, sessionId, identity }
+      return { text, sessionId, identity, usage }
     } catch (err) {
       if (controller.signal.aborted && controller.signal.reason) throw controller.signal.reason
       throw err
@@ -720,7 +1197,8 @@ export class ClaudeCliAdapter implements ProviderAdapter {
 export class GeminiCliAdapter implements ProviderAdapter {
   private store: Store
   private root: string
-  private findBinary: () => string | undefined
+  private findAgy: () => string | undefined
+  private findGemini: () => string | undefined
   private exec: CliExec
   private stream: CliStreamExec
 
@@ -729,23 +1207,33 @@ export class GeminiCliAdapter implements ProviderAdapter {
     root: string,
     opts?: {
       findBinary?: () => string | undefined
+      findAgyBinary?: () => string | undefined
       exec?: CliExec
       stream?: CliStreamExec
     },
   ) {
     this.store = store
     this.root = root
-    this.findBinary = opts?.findBinary ?? (() => findCliBinary("gemini"))
+    this.findAgy = opts?.findAgyBinary ?? (opts?.findBinary ? () => undefined : () => findCliBinary("agy"))
+    this.findGemini = opts?.findBinary ?? (() => findCliBinary("gemini"))
     this.exec = opts?.exec ?? defaultCliExec
     this.stream = opts?.stream ?? defaultCliStreamExec
   }
 
-  private workDir(account: WebAccount) {
+  private resolveBinary(): { binary: string; flavor: "agy" | "gemini" } | null {
+    const agy = this.findAgy()
+    if (agy) return { binary: agy, flavor: "agy" }
+    const gemini = this.findGemini()
+    if (gemini) return { binary: gemini, flavor: "gemini" }
+    return null
+  }
+
+  private workDir(account: WebAccount, workspaceCwd?: string, inheritHostConfig?: boolean) {
     const base = path.join(this.root, "gemini", account.id)
     const chat = path.join(base, "chat")
     mkdirSync(chat, { recursive: true, mode: 0o700 })
-    const homeDir = account.hostCli ? undefined : directory(base)
-    return { homeDir, cwd: directory(chat) }
+    const homeDir = account.hostCli || inheritHostConfig === true ? undefined : directory(base)
+    return { homeDir, cwd: workspaceCwd ? directory(workspaceCwd) : directory(chat) }
   }
 
   private detectAuth(homeDir?: string, inheritEnv = false) {
@@ -786,20 +1274,56 @@ export class GeminiCliAdapter implements ProviderAdapter {
   }
 
   async inspect(account: WebAccount, signal: AbortSignal): Promise<ProviderInspection> {
-    const binary = this.findBinary()
-    if (!binary) {
+    const found = this.resolveBinary()
+    if (!found) {
       return {
         identity: "",
         status: {
           signedIn: false,
           cliInstalled: false,
           confirmed: false,
-          reason: "Gemini CLI(gemini)가 설치되어 있지 않습니다. 공식 CLI를 설치하거나 Antigravity 공식 웹을 사용하세요.",
+          reason:
+            "Antigravity CLI(agy) 또는 Gemini CLI(gemini)가 설치되어 있지 않습니다. 공식 CLI를 설치하거나 Antigravity 공식 웹을 사용하세요.",
         },
       }
     }
     const { homeDir, cwd } = this.workDir(account)
-    const ver = await this.exec(binary, ["--version"], {
+
+    if (found.flavor === "agy") {
+      // Zero-token official quota & auth check via `agy usage --json`.
+      const usageRes = await this.exec(found.binary, ["usage", "--json"], {
+        cwd,
+        env: geminiEnv(undefined, true),
+        signal,
+        timeout: 10000,
+      })
+      if (usageRes.code === 0) {
+        const parsed = parseAgyUsageJson(usageRes.stdout, account.id)
+        if (parsed) {
+          const confirmed = this.store
+            .list("approvals")
+            .some((v) => v.id === account.id && v.identity === parsed.identity)
+          parsed.status.confirmed = confirmed
+          return parsed
+        }
+      }
+      const errMsg = redact(usageRes.stderr || usageRes.stdout).trim()
+      if (/sign[- ]?in|login|auth|unauthenticated/i.test(errMsg) || usageRes.code !== 0) {
+        return {
+          identity: "",
+          status: {
+            signedIn: false,
+            cliInstalled: true,
+            cliSource: "system",
+            cliFlavor: "agy",
+            confirmed: false,
+            reason: "Antigravity CLI(agy) 로그인이 필요합니다. 터미널에서 agy 로그인을 완료하세요.",
+          },
+        }
+      }
+    }
+
+    const ver = await this.exec(found.binary, ["--version"], {
       cwd,
       env: geminiEnv(homeDir, true),
       signal,
@@ -812,7 +1336,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
           signedIn: false,
           cliInstalled: false,
           confirmed: false,
-          reason: "Gemini CLI 실행을 확인할 수 없습니다.",
+          reason: "Gemini/Antigravity CLI 실행을 확인할 수 없습니다.",
         },
       }
     }
@@ -824,14 +1348,15 @@ export class GeminiCliAdapter implements ProviderAdapter {
           signedIn: false,
           cliInstalled: true,
           cliSource: "system",
+          cliFlavor: found.flavor,
           confirmed: false,
           reason:
-            "Gemini CLI 인증 정보가 없습니다. 터미널에서 gemini 인증(API 키·Vertex AI·Code Assist)을 완료하거나 환경 변수를 설정하세요.",
+            "Gemini CLI 인증 정보가 없습니다. Antigravity CLI(agy) 또는 Gemini CLI 인증을 완료한 뒤 다시 확인하세요.",
         },
       }
     }
     const identity = createHash("sha256")
-      .update(["gemini", account.hostCli ? "host" : account.id, auth.method].join("\0"))
+      .update([found.flavor, account.hostCli ? "host" : account.id, auth.method].join("\0"))
       .digest("hex")
     const confirmed = this.store.list("approvals").some((v) => v.id === account.id && v.identity === identity)
     return {
@@ -843,6 +1368,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
         authMethod: auth.method,
         cliInstalled: true,
         cliSource: "system",
+        cliFlavor: found.flavor,
         confirmed,
         reason: "",
       },
@@ -850,40 +1376,275 @@ export class GeminiCliAdapter implements ProviderAdapter {
   }
 
   async detectHost(signal: AbortSignal): Promise<ProviderInspection | null> {
-    const binary = this.findBinary()
-    if (!binary) return null
+    if (!this.resolveBinary()) return null
     const probe: WebAccount = { id: "host-gemini", provider: "gemini", name: "Gemini", browser: "chrome", hostCli: true }
     const inspected = await this.inspect(probe, signal)
     return inspected.status.signedIn && !inspected.status.reason ? inspected : null
   }
 
   async login(account: WebAccount, signal: AbortSignal): Promise<ProviderInspection> {
-    // Gemini CLI ended consumer OAuth in June 2026; re-inspect local auth setup without extracting credentials.
+    const found = this.resolveBinary()
+    if (found?.flavor === "agy") {
+      const { cwd } = this.workDir(account)
+      this.store.put("approvals", { id: account.id, identity: "" })
+      await this.exec(found.binary, ["login"], {
+        cwd,
+        env: geminiEnv(undefined, true),
+        signal,
+        timeout: 180000,
+      }).catch(() => {})
+    }
     return this.inspect(account, signal)
   }
 
   async logout(account: WebAccount, _signal: AbortSignal): Promise<Subscription> {
     this.store.put("approvals", { id: account.id, identity: "" })
+    const found = this.resolveBinary()
     return {
       signedIn: false,
-      cliInstalled: !!this.findBinary(),
+      cliInstalled: !!found,
+      cliFlavor: found?.flavor,
       confirmed: false,
       reason: "연동을 해제했습니다.",
     }
   }
 
   async turn(options: ProviderTurnOptions): Promise<ProviderTurnResult> {
-    const binary = this.findBinary()
-    check(binary, "Gemini CLI(gemini)가 설치되어 있지 않습니다.")
+    const found = this.resolveBinary()
+    check(found, "Antigravity CLI(agy) 또는 Gemini CLI(gemini)가 설치되어 있지 않습니다.")
     const { identity, status } = await this.inspect(options.account, options.signal)
     if (!status.signedIn || status.reason) {
-      throw new Stop("authentication", status.reason || "Gemini CLI 인증이 필요합니다.")
+      throw new Stop("authentication", status.reason || "Antigravity/Gemini CLI 인증이 필요합니다.")
     }
     if (!status.confirmed) {
-      throw new Stop("authentication", "Gemini 사용량 및 과금 설정을 확인한 뒤 연동하세요.")
+      throw new Stop("authentication", "Antigravity/Gemini 사용량 및 과금 설정을 확인한 뒤 연동하세요.")
     }
-    const { homeDir, cwd } = this.workDir(options.account)
-    const args = ["--output-format", "stream-json"]
+    const mode: AgentMode = options.agentMode ?? "auto"
+    const useWorkspace = mode !== "chat" && !!options.cwd
+    const { homeDir, cwd } = this.workDir(
+      options.account,
+      useWorkspace ? options.cwd : undefined,
+      options.inheritHostConfig,
+    )
+
+    const args: string[] = []
+    if (found.flavor === "agy") {
+      args.push("-p", "--output-format", "stream-json")
+      if (mode === "plan" || mode === "chat") args.push("--mode", "plan")
+      else if (mode === "accept-edits") args.push("--mode", "accept-edits")
+      else if (mode === "full-auto") args.push("--dangerously-skip-permissions")
+      else args.push("--mode", "auto")
+      if (options.model?.trim()) args.push("--model", options.model.trim())
+      if (options.effort) args.push("--effort", options.effort)
+      if (options.sessionId) args.push("--conversation", options.sessionId)
+    } else {
+      args.push("--output-format", "stream-json")
+      if (mode === "plan" || mode === "chat") args.push("--approval-mode", "default")
+      else if (mode === "full-auto") args.push("--approval-mode", "yolo")
+      else args.push("--approval-mode", "auto_edit")
+      if (options.model?.trim()) args.push("--model", options.model.trim())
+      if (options.sessionId) args.push("--resume", options.sessionId)
+    }
+
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(options.signal.reason)
+    options.signal.throwIfAborted()
+    options.signal.addEventListener("abort", onAbort, { once: true })
+
+    let sessionId = options.sessionId
+    let streamError = ""
+    let usage: TokenUsage | undefined
+    const redactor = createRedactingStream(options.onDelta)
+    const parseLine = found.flavor === "agy" ? parseAgyStreamLine : parseGeminiStreamLine
+
+    try {
+      const { code, stderr } = await this.stream(found.binary, args, {
+        cwd,
+        env: geminiEnv(found.flavor === "agy" ? undefined : homeDir, true),
+        signal: controller.signal,
+        stdin: options.prompt,
+        onLine: (line) => {
+          const ev = parseLine(line)
+          if (ev.kind === "init") {
+            sessionId = ev.sessionId
+            options.onSession?.(ev.sessionId, identity)
+          } else if (ev.kind === "delta") {
+            if (!redactor.push(ev.text)) controller.abort(new Stop("failure", "응답이 너무 깁니다."))
+          } else if (ev.kind === "tool") {
+            options.onTool?.(ev.event)
+          } else if (ev.kind === "result") {
+            if (ev.sessionId) {
+              sessionId = ev.sessionId
+              options.onSession?.(ev.sessionId, identity)
+            }
+            if (ev.usage) usage = ev.usage
+            if (ev.isError) streamError = ev.text || "Antigravity/Gemini 실행 오류"
+            else if (!redactor.current().trim() && ev.text) redactor.push(ev.text)
+          } else if (ev.kind === "error") {
+            streamError = ev.message
+          }
+        },
+      })
+      if (controller.signal.aborted && controller.signal.reason) throw controller.signal.reason
+      const text = redactor.finish().trim()
+      const combinedError = (streamError || (code !== 0 ? stderr.trim() : "")).trim()
+      if (combinedError || (found.flavor === "agy" && code === 3)) {
+        if (
+          options.sessionId &&
+          /session.*not found|conversation.*not found|could not resume/i.test(combinedError)
+        ) {
+          throw new SessionExpiredError(combinedError)
+        }
+        // Antigravity CLI exits with code 3 on quota exhaustion.
+        const kind = found.flavor === "agy" && code === 3 ? "quota" : classifyProviderError(combinedError)
+        const resetAt =
+          parseResetTime(combinedError) ??
+          (kind === "quota" ? Math.floor(Date.now() / 1000) + DEFAULT_QUOTA_COOLDOWN_SEC : undefined)
+        throw new Stop(
+          kind,
+          redact(combinedError || "Antigravity 사용 한도에 도달했습니다.").slice(0, 500),
+          resetAt,
+        )
+      }
+      check(text, "Gemini 응답 내용이 없습니다.")
+      return { text, sessionId, identity, usage }
+    } catch (err) {
+      if (controller.signal.aborted && controller.signal.reason) throw controller.signal.reason
+      throw err
+    } finally {
+      options.signal.removeEventListener("abort", onAbort)
+    }
+  }
+}
+
+export class CommandCodeCliAdapter implements ProviderAdapter {
+  private store: Store
+  private root: string
+  private findBinary: () => string | undefined
+  private exec: CliExec
+  private stream: CliStreamExec
+
+  constructor(
+    store: Store,
+    root: string,
+    opts?: {
+      findBinary?: () => string | undefined
+      exec?: CliExec
+      stream?: CliStreamExec
+    },
+  ) {
+    this.store = store
+    this.root = root
+    this.findBinary = opts?.findBinary ?? (() => findCliBinary("command"))
+    this.exec = opts?.exec ?? defaultCliExec
+    this.stream = opts?.stream ?? defaultCliStreamExec
+  }
+
+  private workDir(account: WebAccount, workspaceCwd?: string) {
+    const base = path.join(this.root, "command", account.id)
+    const chat = path.join(base, "chat")
+    mkdirSync(chat, { recursive: true, mode: 0o700 })
+    return { cwd: workspaceCwd ? directory(workspaceCwd) : directory(chat) }
+  }
+
+  async inspect(account: WebAccount, signal: AbortSignal): Promise<ProviderInspection> {
+    const binary = this.findBinary()
+    if (!binary) {
+      return {
+        identity: "",
+        status: {
+          signedIn: false,
+          cliInstalled: false,
+          confirmed: false,
+          reason:
+            "Command Code 로컬 CLI(cmd / Windows는 cmdc)가 설치되어 있지 않습니다. npm i -g command-code 후 로그인하세요.",
+        },
+      }
+    }
+    const { cwd } = this.workDir(account)
+    const res = await this.exec(binary, ["status"], {
+      cwd,
+      env: commandCodeEnv(true),
+      signal,
+      timeout: 8000,
+    })
+    const parsed = parseCommandCodeStatus(res.code === 0 ? res.stdout : "", account.id)
+    const confirmed =
+      !!parsed.identity &&
+      this.store.list("approvals").some((v) => v.id === account.id && v.identity === parsed.identity)
+    parsed.status.confirmed = confirmed
+    return parsed
+  }
+
+  async detectHost(signal: AbortSignal): Promise<ProviderInspection | null> {
+    const binary = this.findBinary()
+    if (!binary) return null
+    const probeDir = path.join(this.root, "command", "probe")
+    mkdirSync(probeDir, { recursive: true, mode: 0o700 })
+    const res = await this.exec(binary, ["status"], {
+      cwd: directory(probeDir),
+      env: commandCodeEnv(true),
+      signal,
+      timeout: 8000,
+    })
+    if (res.code !== 0) return null
+    const parsed = parseCommandCodeStatus(res.stdout, "host-command")
+    return parsed.status.signedIn && !parsed.status.reason ? parsed : null
+  }
+
+  async login(account: WebAccount, signal: AbortSignal): Promise<ProviderInspection> {
+    const binary = this.findBinary()
+    check(binary, "Command Code 로컬 CLI가 설치되어 있지 않습니다.")
+    const { cwd } = this.workDir(account)
+    this.store.put("approvals", { id: account.id, identity: "" })
+    const res = await this.exec(binary, ["login"], {
+      cwd,
+      env: commandCodeEnv(true),
+      signal,
+      timeout: 180000,
+    })
+    check(res.code === 0, redact(res.stderr || res.stdout).trim() || "Command Code CLI 로그인을 완료하지 못했습니다.")
+    return this.inspect(account, signal)
+  }
+
+  async logout(account: WebAccount, signal: AbortSignal): Promise<Subscription> {
+    this.store.put("approvals", { id: account.id, identity: "" })
+    const binary = this.findBinary()
+    if (binary) {
+      const { cwd } = this.workDir(account)
+      await this.exec(binary, ["logout"], {
+        cwd,
+        env: commandCodeEnv(true),
+        signal,
+        timeout: 15000,
+      }).catch(() => {})
+    }
+    return {
+      signedIn: false,
+      cliInstalled: !!binary,
+      confirmed: false,
+      reason: "로그아웃했습니다.",
+    }
+  }
+
+  async turn(options: ProviderTurnOptions): Promise<ProviderTurnResult> {
+    const binary = this.findBinary()
+    check(binary, "Command Code 로컬 CLI가 설치되어 있지 않습니다.")
+    const { identity, status } = await this.inspect(options.account, options.signal)
+    if (!status.signedIn || status.reason) {
+      throw new Stop("authentication", status.reason || "Command Code CLI 로그인이 필요합니다.")
+    }
+    if (!status.confirmed) {
+      throw new Stop("authentication", "Command Code 로컬 CLI 사용량 설정을 확인한 뒤 연동하세요.")
+    }
+    const mode: AgentMode = options.agentMode ?? "auto"
+    const useWorkspace = mode !== "chat" && !!options.cwd
+    const { cwd } = this.workDir(options.account, useWorkspace ? options.cwd : undefined)
+
+    const args = ["-p", "--output-format", "json"]
+    if (mode === "accept-edits" || mode === "auto") args.push("--accept-edits")
+    else if (mode === "full-auto") args.push("--yolo")
+    if (options.model?.trim()) args.push("--model", options.model.trim())
     if (options.sessionId) args.push("--resume", options.sessionId)
 
     const controller = new AbortController()
@@ -893,26 +1654,32 @@ export class GeminiCliAdapter implements ProviderAdapter {
 
     let sessionId = options.sessionId
     let streamError = ""
+    let usage: TokenUsage | undefined
     const redactor = createRedactingStream(options.onDelta)
 
     try {
       const { code, stderr } = await this.stream(binary, args, {
         cwd,
-        env: geminiEnv(homeDir, true),
+        env: commandCodeEnv(true),
         signal: controller.signal,
         stdin: options.prompt,
         onLine: (line) => {
-          const ev = parseGeminiStreamLine(line)
-          if (ev.kind === "init") {
+          const ev = parseCommandCodeStreamLine(line)
+          if (ev.kind === "session") {
             sessionId = ev.sessionId
             options.onSession?.(ev.sessionId, identity)
           } else if (ev.kind === "delta") {
             if (!redactor.push(ev.text)) controller.abort(new Stop("failure", "응답이 너무 깁니다."))
+          } else if (ev.kind === "tool") {
+            options.onTool?.(ev.event)
           } else if (ev.kind === "result") {
-            if (ev.isError) streamError = ev.text || "Gemini 실행 오류"
+            if (ev.sessionId) {
+              sessionId = ev.sessionId
+              options.onSession?.(ev.sessionId, identity)
+            }
+            if (ev.usage) usage = ev.usage
+            if (ev.isError) streamError = ev.text || "Command Code 실행 오류"
             else if (!redactor.current().trim() && ev.text) redactor.push(ev.text)
-          } else if (ev.kind === "error") {
-            streamError = ev.message
           }
         },
       })
@@ -929,8 +1696,8 @@ export class GeminiCliAdapter implements ProviderAdapter {
           (kind === "quota" ? Math.floor(Date.now() / 1000) + DEFAULT_QUOTA_COOLDOWN_SEC : undefined)
         throw new Stop(kind, redact(combinedError).slice(0, 500), resetAt)
       }
-      check(text, "Gemini 응답 내용이 없습니다.")
-      return { text, sessionId, identity }
+      check(text, "Command Code 응답 내용이 없습니다.")
+      return { text, sessionId, identity, usage }
     } catch (err) {
       if (controller.signal.aborted && controller.signal.reason) throw controller.signal.reason
       throw err

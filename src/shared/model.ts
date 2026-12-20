@@ -1,4 +1,4 @@
-import type { CloudOperations, FailoverConfig, WebAccount } from "./cloud.ts"
+import type { CloudOperations, FailoverConfig, TokenUsage, WebAccount } from "./cloud.ts"
 
 export type Values = Record<string, string | number | boolean>
 export type PortType = "text" | "int" | "bool"
@@ -124,6 +124,7 @@ export interface Run {
   resumeAt?: number
   activeAccount?: string
   activeProvider?: string
+  usage?: TokenUsage
 }
 export interface Entry {
   run: string

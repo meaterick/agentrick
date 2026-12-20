@@ -46,6 +46,7 @@ export function publicRun(job: Job): Run {
     resumeAt,
     activeAccount,
     activeProvider,
+    usage,
   } = job
   const resources = Object.fromEntries(
     Object.entries(job.resources).map(([key, resource]) => [key, resource.id]),
@@ -68,6 +69,7 @@ export function publicRun(job: Job): Run {
     resumeAt,
     activeAccount,
     activeProvider,
+    usage,
     resources,
     steps,
   }
@@ -515,6 +517,7 @@ export class Engine {
         node: key,
         state: step.state,
         ...(job.activeProvider ? { provider: job.activeProvider, accountId: job.activeAccount } : {}),
+        ...(job.usage ? { usage: job.usage } : {}),
         ...step.outputs,
       })
       if (job.activeAccount && step.cursor.sessions?.[job.activeAccount]) {

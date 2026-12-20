@@ -14,15 +14,16 @@ import {
   X,
 } from "lucide-react"
 import { active, type Action, type Entry, type Run } from "../shared/model.ts"
-import { isProvider, providers } from "../shared/cloud.ts"
+import { isProvider, providers, type TokenUsage } from "../shared/cloud.ts"
 import { catalog } from "../shared/profiles.ts"
 import { IconButton, State, stateNames } from "./common.tsx"
 
 type Control = (id: string, action: Action, key?: string) => void
-type Line = { entry: Entry; text: string }
+type Line = { entry: Entry; text: string; usage?: TokenUsage }
 function lines(events: Entry[]) {
   const result: Line[] = []
   const streams = new Map<string, Line>()
+  const lastStreamByRun = new Map<string, Line>()
   for (const entry of events) {
     const { kind, body } = entry
     if (kind === "stream") {
@@ -32,22 +33,59 @@ function lines(events: Entry[]) {
         previous.text += String(body.text)
         continue
       }
-      const row = { entry, text: String(body.text) }
+      const row: Line = { entry, text: String(body.text) }
       streams.set(id, row)
+      lastStreamByRun.set(entry.run, row)
       result.push(row)
+      continue
+    }
+    if (kind === "result" && body.node === "message") {
+      const target = lastStreamByRun.get(entry.run)
+      if (target && body.usage && typeof body.usage === "object") {
+        target.usage = body.usage as TokenUsage
+      }
       continue
     }
     if (
       kind === "write_start" ||
       (kind === "profile" && ["running", "complete"].includes(String(body.state))) ||
       (kind === "status" && ["running", "queued"].includes(String(body.state))) ||
-      (kind === "result" && body.node === "message") ||
       (kind === "tool" && body.operation === "chat")
     )
       continue
     result.push({ entry, text: String(body.text ?? "") })
   }
   return result
+}
+
+function formatTokens(n: number) {
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n)
+}
+
+function formatUsageLine(usage: TokenUsage) {
+  const parts: string[] = []
+  if (typeof usage.input === "number") {
+    const cacheTotal = usage.input + (usage.cacheRead ?? 0)
+    const cachePct =
+      usage.cacheRead && cacheTotal > 0 ? Math.round((usage.cacheRead / cacheTotal) * 100) : 0
+    parts.push(
+      cachePct > 0
+        ? `입력 ${formatTokens(usage.input)} (캐시 ${cachePct}%)`
+        : `입력 ${formatTokens(usage.input)}`,
+    )
+  } else if (typeof usage.cacheRead === "number" && usage.cacheRead > 0) {
+    parts.push(`캐시 ${formatTokens(usage.cacheRead)}`)
+  }
+  if (typeof usage.output === "number") parts.push(`출력 ${formatTokens(usage.output)}`)
+  if (typeof usage.thinking === "number" && usage.thinking > 0) parts.push(`추론 ${formatTokens(usage.thinking)}`)
+  if (typeof usage.overheadChars === "number") {
+    parts.push(
+      usage.overheadChars === 0
+        ? "추가 오버헤드 0 (일반 CLI 동일)"
+        : `인계 문맥 +${usage.overheadChars.toLocaleString("ko-KR")}자`,
+    )
+  }
+  return parts.join(" · ")
 }
 
 function formatShortReset(epochSec: unknown) {
@@ -64,6 +102,7 @@ function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
   const {
     entry: { kind, body, stamp },
     text,
+    usage,
   } = line
   const rawProfile = String(body.profile || "")
   const baseProfile = isProvider(rawProfile)
@@ -116,7 +155,8 @@ function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
         <div>{text}</div>
       </div>
     )
-  if (kind === "stream")
+  if (kind === "stream") {
+    const usageText = usage ? formatUsageLine(usage) : ""
     return (
       <section className="assistant-line">
         <header>
@@ -125,8 +165,10 @@ function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
           <time>{time}</time>
         </header>
         <div>{text}</div>
+        {usageText && <footer className="usage-meta">{usageText}</footer>}
       </section>
     )
+  }
   if (kind === "workflow")
     return (
       <button className="workflow-line" onClick={inspect}>
@@ -147,8 +189,12 @@ function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
       </button>
     )
   const resetText = formatShortReset(body.resetsAt)
+  const toolSummary = typeof body.summary === "string" && body.summary ? ` · ${body.summary}` : ""
+  const toolStatus =
+    body.status === "error" ? " (오류)" : body.status === "done" ? " (완료)" : ""
   const labels: Record<string, string> = {
     tool: `${body.node} · ${body.operation}`,
+    agent_tool: `${profile} · ${String(body.tool || "도구")}${toolSummary}${toolStatus}`,
     profile: `${profile} · ${stateNames[String(body.state)] || body.state}${resetText ? ` (${resetText} 갱신)` : ""}`,
     profile_skip: resetText
       ? `${profile} · 한도 소진(${resetText} 갱신)으로 건너뜀`
@@ -157,14 +203,20 @@ function EventLine({ line, inspect }: { line: Line; inspect: () => void }) {
     result: `${body.node} · ${stateNames[String(body.state)] || "완료"}`,
     handoff:
       typeof body.from === "string" && body.from && typeof body.to === "string" && body.to
-        ? `${body.from} → ${body.to}로 작업 자동 인계`
+        ? `${body.from} → ${body.to}로 작업 자동 인계${body.hasGitState ? " (Git 변경 상태 포함)" : ""}`
         : `${profile}에 작업 인계`,
     auto_resume: `한도 갱신 시각 도달 · 자동 재개`,
     file: `${body.path} · ${body.change === "created" ? "새 파일" : "수정"}`,
     test: String(body.summary),
   }
   const Icon =
-    kind === "file" ? FileCode2 : kind === "handoff" ? ArrowRightLeft : kind === "test" ? Terminal : Box
+    kind === "file"
+      ? FileCode2
+      : kind === "handoff"
+        ? ArrowRightLeft
+        : kind === "test" || kind === "agent_tool"
+          ? Terminal
+          : Box
   return (
     <details className={"event-line " + kind}>
       <summary>
