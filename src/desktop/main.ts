@@ -246,7 +246,7 @@ async function openWindow() {
   subscriptions = new Subscriptions(
     runtime.store,
     runtime.data,
-    (home, signal) => connectCodex(executable, home, signal),
+    (home, signal, agentCapable) => connectCodex(executable, home, signal, agentCapable),
     (id, url) => cloud.authorize(id, url),
     runCodexCloud(executable),
   )
@@ -254,6 +254,10 @@ async function openWindow() {
     codexBinary: executable,
     defaultBrowser: () => "default",
     onNotify: notifyDesktop,
+    openUrl: async (url) => {
+      check(new URL(url).protocol === "https:", "안전한 HTTPS 주소만 열 수 있습니다.")
+      await shell.openExternal(url)
+    },
     confirmInstall: async (spec) => {
       const answer = await dialog.showMessageBox(window, {
         type: "question",

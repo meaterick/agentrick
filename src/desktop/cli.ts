@@ -141,6 +141,9 @@ export function findCliBinary(name: "claude" | "agy" | "gemini" | "command"): st
 
   const extraDirs = win
     ? [
+        path.join(home, ".local", "bin"),
+        path.join(home, ".claude", "bin"),
+        path.join(home, ".claude", "local"),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "agy", "bin"),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", name),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "claude-code"),
@@ -149,8 +152,11 @@ export function findCliBinary(name: "claude" | "agy" | "gemini" | "command"): st
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "antigravity", "bin"),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links"),
         process.env.APPDATA && path.join(process.env.APPDATA, "npm"),
-        path.join(home, ".local", "bin"),
-        path.join(home, ".claude", "local"),
+        process.env.VOLTA_HOME && path.join(process.env.VOLTA_HOME, "bin"),
+        process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Volta", "bin"),
+        process.env.NVM_SYMLINK,
+        path.join(home, "scoop", "shims"),
+        path.join(home, ".bun", "bin"),
       ].filter((v): v is string => !!v)
     : [
         path.join(home, ".local", "bin"),
@@ -160,9 +166,11 @@ export function findCliBinary(name: "claude" | "agy" | "gemini" | "command"): st
         "/usr/bin",
       ]
 
-  for (const dir of [...pathDirs, ...extraDirs]) {
-    for (const binName of names) {
-      for (const ext of exts) {
+  const dirs = [...pathDirs, ...extraDirs]
+  // On Windows, prefer native .exe binaries everywhere before falling back to .cmd/.bat shims.
+  for (const ext of exts) {
+    for (const dir of dirs) {
+      for (const binName of names) {
         const candidate = path.join(dir, binName + ext)
         if (name === "command" && isWindowsSystemCmd(candidate)) continue
         if (isFile(candidate)) return candidate
@@ -172,18 +180,23 @@ export function findCliBinary(name: "claude" | "agy" | "gemini" | "command"): st
   return undefined
 }
 
-function findNodeBinary(): string | undefined {
+function findNodeBinary(platform: NodeJS.Platform = process.platform): string | undefined {
   if (!process.versions.electron) return process.execPath
   const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)
+  const home = os.homedir()
   const extraDirs =
-    process.platform === "win32"
+    platform === "win32"
       ? [
           process.env.ProgramFiles && path.join(process.env.ProgramFiles, "nodejs"),
           process.env["ProgramFiles(x86)"] && path.join(process.env["ProgramFiles(x86)"], "nodejs"),
           process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "nodejs"),
+          process.env.NVM_SYMLINK,
+          process.env.VOLTA_HOME && path.join(process.env.VOLTA_HOME, "bin"),
+          process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Volta", "bin"),
+          path.join(home, "scoop", "shims"),
         ].filter((v): v is string => !!v)
       : ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"]
-  const exe = process.platform === "win32" ? "node.exe" : "node"
+  const exe = platform === "win32" ? "node.exe" : "node"
   for (const dir of [...pathDirs, ...extraDirs]) {
     const candidate = path.join(dir, exe)
     if (isFile(candidate)) return candidate
@@ -191,22 +204,103 @@ function findNodeBinary(): string | undefined {
   return undefined
 }
 
-// Resolve npm .cmd shims on Windows into direct node invocations so shell: false always works safely.
-export function resolveSpawnTarget(binary: string, args: string[]): { command: string; args: string[] } {
-  if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(binary)) {
+export interface SpawnTarget {
+  command: string
+  args: string[]
+  envPatch?: NodeJS.ProcessEnv
+  verbatim?: boolean
+}
+
+const UNSAFE_CMD_ARG = /[\r\n\0&|<>^%!"]/
+
+// Resolve Windows .cmd/.bat shims so shell: false NEVER throws spawn EINVAL on Node 20+/24.
+export function resolveSpawnTarget(
+  binary: string,
+  args: string[],
+  opts?: { platform?: NodeJS.Platform; nodeBinary?: string | null; electron?: boolean },
+): SpawnTarget {
+  const platform = opts?.platform ?? process.platform
+  if (platform === "win32" && /\.(?:cmd|bat)$/i.test(binary)) {
+    const dir = path.dirname(binary)
     try {
       const text = readFileSync(binary, "utf8")
-      const jsMatch = text.match(/(?:%dp0%|%~dp0)\\([^"\r\n]+\.(?:m?js|cjs))/i)
-      if (jsMatch) {
-        const script = path.resolve(path.dirname(binary), jsMatch[1])
-        const nodeBin = findNodeBinary()
-        if (isFile(script) && nodeBin) return { command: nodeBin, args: [script, ...args] }
+      // 1. Check for a native .exe wrapper target inside the .cmd shim (Scoop / WinGet / vendor wrapper).
+      const exeMatches = [
+        ...text.matchAll(/(?:%dp0%|%~dp0)[\\/]?([^"\r\n]+\.exe)/gi),
+        ...text.matchAll(/"([A-Za-z]:[\\/][^"\r\n]+\.exe)"/g),
+      ]
+      for (const m of exeMatches) {
+        const raw = m[1].replaceAll("\\", path.sep)
+        if (/(?:^|[\\/])(?:node|cmd|powershell|pwsh)\.exe$/i.test(raw)) continue
+        const exePath = /^[A-Za-z]:[\\/]/.test(raw) ? raw : path.resolve(dir, raw)
+        if (isFile(exePath)) return { command: exePath, args }
+      }
+      // 2. Check for an npm / pnpm / yarn / bun JS shim target (.js, .mjs, .cjs).
+      const jsMatches = [
+        ...text.matchAll(/(?:%dp0%|%~dp0)[\\/]?([^"\r\n]+\.(?:m?js|cjs))/gi),
+        ...text.matchAll(/"([A-Za-z]:[\\/][^"\r\n]+\.(?:m?js|cjs))"/g),
+      ]
+      for (const m of jsMatches) {
+        const raw = m[1].replaceAll("\\", path.sep)
+        const script = /^[A-Za-z]:[\\/]/.test(raw) ? raw : path.resolve(dir, raw)
+        if (isFile(script)) {
+          const nodeBin = opts?.nodeBinary !== undefined ? opts.nodeBinary : findNodeBinary(platform)
+          if (nodeBin) return { command: nodeBin, args: [script, ...args] }
+          // Fall back to Electron's built-in Node runtime if system node.exe is not on PATH.
+          if (opts?.electron ?? Boolean(process.versions.electron)) {
+            return {
+              command: process.execPath,
+              args: [script, ...args],
+              envPatch: { ELECTRON_RUN_AS_NODE: "1" },
+            }
+          }
+        }
       }
     } catch {
-      // Fall through to binary path.
+      // Fall through to safe cmd.exe fallback below.
+    }
+    // 3. Last resort for unrecognized .cmd/.bat shims: run via cmd.exe /d /s /c with strict arg checks.
+    check(
+      !UNSAFE_CMD_ARG.test(binary) && args.every((a) => !UNSAFE_CMD_ARG.test(a)),
+      "실행 경로 또는 인자에 안전하지 않은 문자가 포함되어 있습니다.",
+    )
+    const cmdLine = `"${[binary, ...args].map((v) => `"${v}"`).join(" ")}"`
+    return {
+      command: process.env.COMSPEC || "C:\\Windows\\System32\\cmd.exe",
+      args: ["/d", "/s", "/c", cmdLine],
+      verbatim: true,
     }
   }
   return { command: binary, args }
+}
+
+const TRUSTED_AUTH_ORIGINS = new Set([
+  "https://claude.ai",
+  "https://console.anthropic.com",
+  "https://anthropic.com",
+  "https://accounts.google.com",
+  "https://antigravity.google",
+  "https://antigravity.google.com",
+  "https://commandcode.ai",
+  "https://auth.openai.com",
+  "https://chatgpt.com",
+])
+
+export function extractTrustedAuthUrl(text: string): string | undefined {
+  const matches = text.match(/https:\/\/[^\s"'<>)\]]+/g)
+  if (!matches) return undefined
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, "")
+    try {
+      const parsed = new URL(cleaned)
+      if (parsed.protocol === "https:" && !parsed.username && !parsed.password && TRUSTED_AUTH_ORIGINS.has(parsed.origin)) {
+        return parsed.href
+      }
+    } catch {
+      // Ignore malformed URLs.
+    }
+  }
+  return undefined
 }
 
 const SAFE_ENV_KEYS = [
@@ -283,7 +377,13 @@ export interface ExecResult {
 export type CliExec = (
   binary: string,
   args: string[],
-  opts: { cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; timeout: number },
+  opts: {
+    cwd: string
+    env: NodeJS.ProcessEnv
+    signal: AbortSignal
+    timeout: number
+    openUrl?: (url: string) => Promise<void>
+  },
 ) => Promise<ExecResult>
 
 export type CliStreamExec = (
@@ -300,72 +400,147 @@ export type CliStreamExec = (
 
 export const defaultCliExec: CliExec = (binary, args, opts) =>
   new Promise((resolve, reject) => {
-    const target = resolveSpawnTarget(binary, args)
-    execFile(
-      target.command,
-      target.args,
-      {
-        cwd: opts.cwd,
-        env: opts.env,
-        signal: opts.signal,
-        timeout: opts.timeout,
-        encoding: "utf8",
-        windowsHide: true,
-        shell: false,
-        maxBuffer: 2 * 1024 * 1024,
-      },
-      (err, stdout, stderr) => {
-        if (err && opts.signal.aborted) return reject(opts.signal.reason)
-        const code = err && typeof (err as { code?: unknown }).code === "number" ? Number(err.code) : err ? 1 : 0
-        resolve({ stdout: stdout ?? "", stderr: stderr ?? "", code })
-      },
-    )
+    try {
+      opts.signal.throwIfAborted()
+      const target = resolveSpawnTarget(binary, args)
+      const env = target.envPatch ? { ...opts.env, ...target.envPatch } : opts.env
+      if (opts.openUrl) {
+        // Streaming interactive-safe execution for CLI login commands: auto-opens trusted OAuth URL if CLI prints it.
+        const child = spawn(target.command, target.args, {
+          cwd: opts.cwd,
+          env,
+          shell: false,
+          windowsHide: true,
+          windowsVerbatimArguments: target.verbatim,
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+        let stdout = ""
+        let stderr = ""
+        let settled = false
+        let openedUrl = false
+        let urlTimer: NodeJS.Timeout | undefined
+        const timeoutTimer = setTimeout(() => {
+          if (child.exitCode === null) child.kill()
+          finish(() => reject(new Error("CLI 로그인 응답 시간이 초과되었습니다.")))
+        }, opts.timeout)
+        const finish = (fn: () => void) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timeoutTimer)
+          if (urlTimer) clearTimeout(urlTimer)
+          opts.signal.removeEventListener("abort", onAbort)
+          fn()
+        }
+        const onAbort = () => {
+          if (child.exitCode === null) child.kill()
+          finish(() => reject(opts.signal.reason))
+        }
+        opts.signal.addEventListener("abort", onAbort, { once: true })
+        const inspectForUrl = (chunk: string) => {
+          if (openedUrl || urlTimer || !opts.openUrl) return
+          const url = extractTrustedAuthUrl(chunk)
+          if (!url) return
+          // Wait briefly in case the CLI itself launches the browser; otherwise open in user's browser automatically.
+          urlTimer = setTimeout(() => {
+            if (settled || openedUrl) return
+            openedUrl = true
+            void opts.openUrl?.(url).catch(() => {})
+          }, 1500)
+        }
+        child.stdout.on("data", (buf: Buffer) => {
+          const text = buf.toString("utf8")
+          if (stdout.length < 262144) stdout += text
+          inspectForUrl(stdout)
+        })
+        child.stderr.on("data", (buf: Buffer) => {
+          const text = buf.toString("utf8")
+          if (stderr.length < 262144) stderr += text
+          inspectForUrl(stderr)
+        })
+        child.on("error", (err) => finish(() => reject(err)))
+        child.on("close", (code) => finish(() => resolve({ stdout, stderr, code })))
+        return
+      }
+      execFile(
+        target.command,
+        target.args,
+        {
+          cwd: opts.cwd,
+          env,
+          signal: opts.signal,
+          timeout: opts.timeout,
+          encoding: "utf8",
+          windowsHide: true,
+          windowsVerbatimArguments: target.verbatim,
+          shell: false,
+          maxBuffer: 2 * 1024 * 1024,
+        },
+        (err, stdout, stderr) => {
+          if (err && opts.signal.aborted) return reject(opts.signal.reason)
+          const code =
+            err && typeof (err as { code?: unknown }).code === "number" ? Number(err.code) : err ? 1 : 0
+          resolve({ stdout: stdout ?? "", stderr: stderr ?? "", code })
+        },
+      )
+    } catch (err) {
+      reject(err)
+    }
   })
 
 export const defaultCliStreamExec: CliStreamExec = (binary, args, opts) =>
   new Promise((resolve, reject) => {
-    opts.signal.throwIfAborted()
-    const target = resolveSpawnTarget(binary, args)
-    const child = spawn(target.command, target.args, {
-      cwd: opts.cwd,
-      env: opts.env,
-      shell: false,
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    })
-    let stderr = ""
-    let settled = false
-    const finish = (fn: () => void) => {
-      if (settled) return
-      settled = true
-      opts.signal.removeEventListener("abort", onAbort)
-      fn()
+    try {
+      opts.signal.throwIfAborted()
+      const target = resolveSpawnTarget(binary, args)
+      const env = target.envPatch ? { ...opts.env, ...target.envPatch } : opts.env
+      const child = spawn(target.command, target.args, {
+        cwd: opts.cwd,
+        env,
+        shell: false,
+        windowsHide: true,
+        windowsVerbatimArguments: target.verbatim,
+        stdio: ["pipe", "pipe", "pipe"],
+      })
+      let stderr = ""
+      let settled = false
+      const finish = (fn: () => void) => {
+        if (settled) return
+        settled = true
+        opts.signal.removeEventListener("abort", onAbort)
+        fn()
+      }
+      const onAbort = () => {
+        if (child.exitCode === null) child.kill()
+        finish(() => reject(opts.signal.reason))
+      }
+      opts.signal.addEventListener("abort", onAbort, { once: true })
+      child.on("error", (err) => finish(() => reject(err)))
+      child.stderr.on("data", (chunk: Buffer) => {
+        if (stderr.length < 16384) stderr += chunk.toString("utf8")
+      })
+      const rl = createInterface({ input: child.stdout })
+      rl.on("line", (line) => {
+        if (!settled) opts.onLine(line)
+      })
+      child.on("close", (code) => {
+        rl.close()
+        finish(() => resolve({ code, stderr }))
+      })
+      child.stdin.on("error", () => {})
+      child.stdin.end(opts.stdin)
+    } catch (err) {
+      reject(err)
     }
-    const onAbort = () => {
-      if (child.exitCode === null) child.kill()
-      finish(() => reject(opts.signal.reason))
-    }
-    opts.signal.addEventListener("abort", onAbort, { once: true })
-    child.on("error", (err) => finish(() => reject(err)))
-    child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < 16384) stderr += chunk.toString("utf8")
-    })
-    const rl = createInterface({ input: child.stdout })
-    rl.on("line", (line) => {
-      if (!settled) opts.onLine(line)
-    })
-    child.on("close", (code) => {
-      rl.close()
-      finish(() => resolve({ code, stderr }))
-    })
-    child.stdin.on("error", () => {})
-    child.stdin.end(opts.stdin)
   })
 
 export function parseClaudeAuthStatus(stdout: string, accountId: string) {
   let raw: Record<string, unknown>
+  const trimmed = stdout.trim()
+  const jsonStart = trimmed.indexOf("{")
+  const jsonEnd = trimmed.lastIndexOf("}")
+  const jsonSlice = jsonStart >= 0 && jsonEnd > jsonStart ? trimmed.slice(jsonStart, jsonEnd + 1) : trimmed
   try {
-    raw = JSON.parse(stdout.trim()) as Record<string, unknown>
+    raw = JSON.parse(jsonSlice) as Record<string, unknown>
   } catch {
     return {
       identity: "",
@@ -981,6 +1156,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
   private findBinary: () => string | undefined
   private exec: CliExec
   private stream: CliStreamExec
+  private openUrl?: (url: string) => Promise<void>
 
   constructor(
     store: Store,
@@ -989,6 +1165,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       findBinary?: () => string | undefined
       exec?: CliExec
       stream?: CliStreamExec
+      openUrl?: (url: string) => Promise<void>
     },
   ) {
     this.store = store
@@ -996,13 +1173,23 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     this.findBinary = opts?.findBinary ?? (() => findCliBinary("claude"))
     this.exec = opts?.exec ?? defaultCliExec
     this.stream = opts?.stream ?? defaultCliStreamExec
+    this.openUrl = opts?.openUrl
   }
 
-  private workDir(account: WebAccount, workspaceCwd?: string, inheritHostConfig?: boolean) {
+  private usesHostConfig(account: WebAccount, base: string) {
+    if (account.hostCli) return true
+    if (existsSync(path.join(base, ".credentials.json")) || existsSync(path.join(base, ".claude.json"))) {
+      return false
+    }
+    const others = this.store.list("accounts").filter((a) => a.provider === "claude" && a.id !== account.id)
+    return !others.some((a) => a.hostCli)
+  }
+
+  private workDir(account: WebAccount, workspaceCwd?: string) {
     const base = path.join(this.root, "claude", account.id)
     const chat = path.join(base, "chat")
     mkdirSync(chat, { recursive: true, mode: 0o700 })
-    const useHost = account.hostCli || inheritHostConfig === true
+    const useHost = this.usesHostConfig(account, base)
     return {
       configDir: useHost ? undefined : directory(base),
       cwd: workspaceCwd ? directory(workspaceCwd) : directory(chat),
@@ -1023,12 +1210,12 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       }
     }
     const { configDir, cwd } = this.workDir(account)
-    // OpenClaw #170503: allow 10s for claude auth status --json so valid logins never time out.
+    // OpenClaw #170503: allow 15s for claude auth status --json so valid logins never time out.
     const res = await this.exec(binary, ["auth", "status", "--json"], {
       cwd,
       env: claudeEnv(configDir, true),
       signal,
-      timeout: 10000,
+      timeout: 15000,
     })
     const parsed = parseClaudeAuthStatus(res.stdout, account.id)
     parsed.status.cliFlavor = "claude"
@@ -1048,7 +1235,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       cwd: directory(probeDir),
       env: claudeEnv(undefined, true),
       signal,
-      timeout: 10000,
+      timeout: 15000,
     })
     const parsed = parseClaudeAuthStatus(res.stdout, "host-claude")
     parsed.status.cliFlavor = "claude"
@@ -1060,14 +1247,26 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     check(binary, "Claude Code CLI(claude)가 설치되어 있지 않습니다.")
     const { configDir, cwd } = this.workDir(account)
     this.store.put("approvals", { id: account.id, identity: "" })
-    const res = await this.exec(binary, ["auth", "login"], {
+    let res = await this.exec(binary, ["auth", "login", "--claudeai"], {
       cwd,
       env: claudeEnv(configDir, true),
       signal,
       timeout: 180000,
+      openUrl: this.openUrl,
     })
+    if (res.code !== 0 && /unknown option|unrecognized|invalid option/i.test(`${res.stderr}\n${res.stdout}`)) {
+      res = await this.exec(binary, ["auth", "login"], {
+        cwd,
+        env: claudeEnv(configDir, true),
+        signal,
+        timeout: 180000,
+        openUrl: this.openUrl,
+      })
+    }
+    const inspected = await this.inspect(account, signal)
+    if (inspected.status.signedIn) return inspected
     check(res.code === 0, redact(res.stderr || res.stdout).trim() || "Claude CLI 로그인을 완료하지 못했습니다.")
-    return this.inspect(account, signal)
+    return inspected
   }
 
   async logout(account: WebAccount, signal: AbortSignal): Promise<Subscription> {
@@ -1102,11 +1301,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     }
     const mode: AgentMode = options.agentMode ?? "auto"
     const useWorkspace = mode !== "chat" && !!options.cwd
-    const { configDir, cwd } = this.workDir(
-      options.account,
-      useWorkspace ? options.cwd : undefined,
-      options.inheritHostConfig,
-    )
+    const { configDir, cwd } = this.workDir(options.account, useWorkspace ? options.cwd : undefined)
     const args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
     if (mode === "chat") {
       args.push("--tools", "", "--permission-mode", "default")
@@ -1239,6 +1434,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
   private findGemini: () => string | undefined
   private exec: CliExec
   private stream: CliStreamExec
+  private openUrl?: (url: string) => Promise<void>
 
   constructor(
     store: Store,
@@ -1248,6 +1444,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
       findAgyBinary?: () => string | undefined
       exec?: CliExec
       stream?: CliStreamExec
+      openUrl?: (url: string) => Promise<void>
     },
   ) {
     this.store = store
@@ -1256,6 +1453,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
     this.findGemini = opts?.findBinary ?? (() => findCliBinary("gemini"))
     this.exec = opts?.exec ?? defaultCliExec
     this.stream = opts?.stream ?? defaultCliStreamExec
+    this.openUrl = opts?.openUrl
   }
 
   private resolveBinary(): { binary: string; flavor: "agy" | "gemini" } | null {
@@ -1266,11 +1464,11 @@ export class GeminiCliAdapter implements ProviderAdapter {
     return null
   }
 
-  private workDir(account: WebAccount, workspaceCwd?: string, inheritHostConfig?: boolean) {
+  private workDir(account: WebAccount, workspaceCwd?: string) {
     const base = path.join(this.root, "gemini", account.id)
     const chat = path.join(base, "chat")
     mkdirSync(chat, { recursive: true, mode: 0o700 })
-    const homeDir = account.hostCli || inheritHostConfig === true ? undefined : directory(base)
+    const homeDir = account.hostCli ? undefined : directory(base)
     return { homeDir, cwd: workspaceCwd ? directory(workspaceCwd) : directory(chat) }
   }
 
@@ -1333,7 +1531,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
         cwd,
         env: geminiEnv(undefined, true),
         signal,
-        timeout: 10000,
+        timeout: 12000,
       })
       if (usageRes.code === 0) {
         const parsed = parseAgyUsageJson(usageRes.stdout, account.id)
@@ -1355,7 +1553,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
             cliSource: "system",
             cliFlavor: "agy",
             confirmed: false,
-            reason: "Antigravity CLI(agy) 로그인이 필요합니다. 터미널에서 agy 로그인을 완료하세요.",
+            reason: "Antigravity CLI(agy) 로그인이 필요합니다. Antigravity CLI 로그인 버튼을 눌러 인증하세요.",
           },
         }
       }
@@ -1389,7 +1587,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
           cliFlavor: found.flavor,
           confirmed: false,
           reason:
-            "Gemini CLI 인증 정보가 없습니다. Antigravity CLI(agy) 또는 Gemini CLI 인증을 완료한 뒤 다시 확인하세요.",
+            "Gemini CLI 인증 정보가 없습니다. Antigravity CLI(agy)를 설치하거나 터미널에서 gemini를 한 번 실행해 Google 로그인을 완료하세요.",
         },
       }
     }
@@ -1422,17 +1620,29 @@ export class GeminiCliAdapter implements ProviderAdapter {
 
   async login(account: WebAccount, signal: AbortSignal): Promise<ProviderInspection> {
     const found = this.resolveBinary()
-    if (found?.flavor === "agy") {
+    check(found, "Antigravity CLI(agy) 또는 Gemini CLI(gemini)가 설치되어 있지 않습니다.")
+    if (found.flavor === "agy") {
       const { cwd } = this.workDir(account)
       this.store.put("approvals", { id: account.id, identity: "" })
-      await this.exec(found.binary, ["login"], {
+      const res = await this.exec(found.binary, ["login"], {
         cwd,
         env: geminiEnv(undefined, true),
         signal,
         timeout: 180000,
-      }).catch(() => {})
+        openUrl: this.openUrl,
+      })
+      const inspected = await this.inspect(account, signal)
+      if (inspected.status.signedIn) return inspected
+      check(res.code === 0, redact(res.stderr || res.stdout).trim() || "Antigravity CLI 로그인을 완료하지 못했습니다.")
+      return inspected
     }
-    return this.inspect(account, signal)
+    const inspected = await this.inspect(account, signal)
+    if (!inspected.status.signedIn) {
+      throw new Error(
+        "Gemini CLI(gemini)는 대화형 터미널 로그인이 필요합니다. 위의 Antigravity CLI(agy) 공식 설치를 사용하거나 터미널에서 gemini를 실행해 로그인한 뒤 돌아오세요.",
+      )
+    }
+    return inspected
   }
 
   async logout(account: WebAccount, _signal: AbortSignal): Promise<Subscription> {
@@ -1459,11 +1669,7 @@ export class GeminiCliAdapter implements ProviderAdapter {
     }
     const mode: AgentMode = options.agentMode ?? "auto"
     const useWorkspace = mode !== "chat" && !!options.cwd
-    const { homeDir, cwd } = this.workDir(
-      options.account,
-      useWorkspace ? options.cwd : undefined,
-      options.inheritHostConfig,
-    )
+    const { homeDir, cwd } = this.workDir(options.account, useWorkspace ? options.cwd : undefined)
 
     const args: string[] = []
     if (found.flavor === "agy") {
@@ -1561,6 +1767,7 @@ export class CommandCodeCliAdapter implements ProviderAdapter {
   private findBinary: () => string | undefined
   private exec: CliExec
   private stream: CliStreamExec
+  private openUrl?: (url: string) => Promise<void>
 
   constructor(
     store: Store,
@@ -1569,6 +1776,7 @@ export class CommandCodeCliAdapter implements ProviderAdapter {
       findBinary?: () => string | undefined
       exec?: CliExec
       stream?: CliStreamExec
+      openUrl?: (url: string) => Promise<void>
     },
   ) {
     this.store = store
@@ -1576,6 +1784,7 @@ export class CommandCodeCliAdapter implements ProviderAdapter {
     this.findBinary = opts?.findBinary ?? (() => findCliBinary("command"))
     this.exec = opts?.exec ?? defaultCliExec
     this.stream = opts?.stream ?? defaultCliStreamExec
+    this.openUrl = opts?.openUrl
   }
 
   private workDir(account: WebAccount, workspaceCwd?: string) {
@@ -1640,9 +1849,12 @@ export class CommandCodeCliAdapter implements ProviderAdapter {
       env: commandCodeEnv(true),
       signal,
       timeout: 180000,
+      openUrl: this.openUrl,
     })
+    const inspected = await this.inspect(account, signal)
+    if (inspected.status.signedIn) return inspected
     check(res.code === 0, redact(res.stderr || res.stdout).trim() || "Command Code CLI 로그인을 완료하지 못했습니다.")
-    return this.inspect(account, signal)
+    return inspected
   }
 
   async logout(account: WebAccount, signal: AbortSignal): Promise<Subscription> {

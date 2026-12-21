@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import {
   ArrowDown,
   ArrowRightLeft,
@@ -87,6 +87,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
   const [choices, setChoices] = useState<Browser[]>()
   const [error, setError] = useState("")
   const [waiting, setWaiting] = useState(false)
+  const [probing, setProbing] = useState(false)
   const [status, setStatus] = useState("")
   const [usage, setUsage] = useState<Subscription>()
   const [authorizing, setAuthorizing] = useState(false)
@@ -97,11 +98,18 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
   const [poolBusy, setPoolBusy] = useState(false)
   const [config, setConfig] = useState<FailoverConfig>(failover)
   const [caps, setCaps] = useState<WorkspaceCapabilities>()
+  const selectedRef = useRef(selected)
+  const lastFocusRefreshRef = useRef(0)
+  const probePromiseRef = useRef<Promise<void> | null>(null)
 
   const isAuto = selected === AUTO_TAB
   const current = isAuto ? undefined : accounts.find((item) => item.id === selected)
   const provider = current?.provider ?? service
   const info = providers[provider]
+
+  useEffect(() => {
+    selectedRef.current = selected
+  }, [selected])
 
   useEffect(() => setConfig(failover), [failover])
 
@@ -136,12 +144,34 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
     void loadPool(false)
   }, [accounts.length, session.resource])
 
+  async function probeAccount(targetId: string) {
+    if (probePromiseRef.current) return
+    setProbing(true)
+    const task = (async () => {
+      try {
+        const result = await call("cli_account", targetId, "status")
+        if (selectedRef.current === targetId) setUsage(result)
+        await loadPool(false)
+      } catch {
+        // Background status check should not interrupt interactive actions.
+      } finally {
+        setProbing(false)
+        probePromiseRef.current = null
+      }
+    })()
+    probePromiseRef.current = task
+    await task
+  }
+
   async function doWork(work: () => Promise<void>) {
     if (waiting) return
     setWaiting(true)
     setError("")
     setStatus("")
     try {
+      if (probePromiseRef.current) {
+        await probePromiseRef.current.catch(() => {})
+      }
       await work()
     } catch (e) {
       setError(message(e))
@@ -173,12 +203,49 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
       close()
     })
 
+  const confirmAndUse = (targetId: string) =>
+    doWork(async () => {
+      const result = await call("cli_account", targetId, "confirm")
+      if (selectedRef.current === targetId) setUsage(result)
+      if (result.confirmed && !result.reason) {
+        await call("cloud_select", session.id, targetId, true)
+        await refresh()
+        await loadPool(false)
+        close()
+        return
+      }
+      await refresh()
+      await loadPool(false)
+      setStatus(result.reason || "계정 상태를 다시 확인한 뒤 시도하세요.")
+    })
+
+  const confirmAllAndStart = () =>
+    doWork(async () => {
+      const res = await call("confirm_all_ready", session.id)
+      const latestPool = await call("pool_status", false)
+      const hasReady = latestPool.some((item) => item.eligible)
+      if (hasReady && !session.autoSwitch && !(session.cloudAccount && session.direct)) {
+        await call("failover_select", session.id, true).catch(() => {})
+      }
+      await refresh()
+      if (hasReady) {
+        close()
+        return
+      }
+      await loadPool(false)
+      setStatus(
+        res.confirmed > 0
+          ? `${res.confirmed}개 계정을 일괄 활성화했습니다.`
+          : "활성화 가능한 계정을 먼저 로그인하세요.",
+      )
+    })
+
   const page = (account: WebAccount, which: AccountPage) =>
     doWork(async () => {
       await call("account_page", account.id, which)
       setStatus(
         which === "login" && providers[account.provider].cloud
-          ? "브라우저에서 로그인한 계정을 확인한 뒤 아래 버튼으로 이 세션에 연결하세요."
+          ? "공식 웹 페이지를 열었습니다. 앱 안에서 직접 대화하려면 위 CLI 로그인 버튼을 사용하세요."
           : account.isolatedBrowser
             ? "분리된 전용 브라우저 창에서 확인하세요."
             : "현재 사용 중인 브라우저 새 탭에서 확인하세요.",
@@ -191,16 +258,22 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
       if (action === "login") setAuthorizing(true)
       try {
         const result = await call("cli_account", targetId, action)
-        if (targetId === selected) setUsage(result)
-        if (
+        if (selectedRef.current === targetId) setUsage(result)
+        if (action === "login" && result.signedIn && !result.reason && !result.confirmed) {
+          setStatus("로그인을 확인했습니다! 위 '활성화하고 앱에서 바로 시작' 버튼을 누르면 즉시 대화를 시작합니다.")
+        } else if (action === "login" && result.signedIn && result.confirmed && !result.reason) {
+          setStatus("로그인과 활성화가 완료되었습니다. '이 계정으로 앱에서 사용'을 눌러 대화를 시작하세요.")
+        } else if (
           action === "confirm" &&
           result.confirmed &&
           config.autoActivateFailover !== false &&
           !session.autoSwitch &&
-          !session.cloudAccount
+          !(session.cloudAccount && session.direct)
         ) {
           await call("failover_select", session.id, true).catch(() => {})
           setStatus("활성화를 완료하고 현재 세션에 통합 자동 전환을 자동 적용했습니다.")
+        } else if (action === "confirm" && result.confirmed) {
+          setStatus("활성화를 완료했습니다. '이 계정으로 앱에서 사용'을 눌러 바로 대화를 시작하세요.")
         }
         await refresh()
         await loadPool(false)
@@ -218,10 +291,33 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
     })
 
   useEffect(() => {
-    if (current?.provider === "codex" && !busy) {
-      void inspect("status", current.id)
+    if (
+      current &&
+      (current.provider === "codex" ||
+        current.provider === "claude" ||
+        current.provider === "gemini" ||
+        current.provider === "command") &&
+      !busy
+    ) {
+      void probeAccount(current.id)
     }
   }, [selected])
+
+  useEffect(() => {
+    const onFocus = () => {
+      if (waiting || authorizing || busy || poolBusy) return
+      const now = Date.now()
+      if (now - lastFocusRefreshRef.current < 2500) return
+      lastFocusRefreshRef.current = now
+      if (isAuto) {
+        void loadPool(true)
+      } else if (current) {
+        void probeAccount(current.id)
+      }
+    }
+    window.addEventListener("focus", onFocus)
+    return () => window.removeEventListener("focus", onFocus)
+  }, [isAuto, current?.id, waiting, authorizing, busy, poolBusy])
 
   useEffect(() => {
     if (
@@ -378,6 +474,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
     .filter((item): item is AccountStatus => !!item)
   const unlinkedItems = pool.filter((item) => !config.order.includes(item.accountId))
   const readyCount = linkedItems.filter((item) => item.eligible).length
+  const pendingItems = pool.filter((item) => item.signedIn && !item.reason && !item.confirmed)
   const isLinked = current ? config.order.includes(current.id) : false
   const currentPool = current ? poolById.get(current.id) : undefined
   const currentReadyDirect = Boolean(
@@ -441,6 +538,16 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
           </button>
         </nav>
         <div className="account-detail">
+          {(error || status) && (
+            <div className="top-feedback">
+              {error && <ErrorLine text={error} />}
+              {status && (
+                <div role="status" className="account-feedback">
+                  {status}
+                </div>
+              )}
+            </div>
+          )}
           {isAuto ? (
             <>
               <div className="account-title">
@@ -453,6 +560,22 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                 </div>
                 <span className="spacer" />
               </div>
+              {pendingItems.length > 0 && (
+                <div className="login-ready-banner">
+                  <div>
+                    <strong>{pendingItems.map((item) => item.name).join(", ")} 로그인 완료!</strong>
+                    <p>아래 버튼을 누르면 활성화하고 즉시 앱 안에서 대화를 시작합니다.</p>
+                  </div>
+                  <button
+                    className="primary"
+                    disabled={disabled || poolBusy}
+                    onClick={confirmAllAndStart}
+                  >
+                    <Check size={15} />
+                    활성화하고 앱에서 바로 시작
+                  </button>
+                </div>
+              )}
               <p>
                 Claude, Codex(GPT), Antigravity(Gemini), Command Code를 원클릭으로 설치·로그인하고 연동합니다.
                 한 계정의 사용량이 다 되면 문맥을 다음 계정으로 자동 인계하며, 모두 소진되면 가장 빠른 갱신
@@ -465,6 +588,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   const pendingItem = provItems.find(
                     (item) => item.signedIn && !item.reason && !item.confirmed,
                   )
+                  const blockedItem = provItems.find((item) => item.signedIn && !!item.reason)
                   const cliReady =
                     prov === "codex"
                       ? true
@@ -480,7 +604,9 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   return (
                     <div
                       key={prov}
-                      className={"qc-card" + (readyItem ? " ready" : pendingItem ? " warn" : "")}
+                      className={
+                        "qc-card" + (readyItem ? " ready" : pendingItem || blockedItem ? " warn" : "")
+                      }
                     >
                       <div className="qc-head">
                         <ServiceMark provider={prov} />
@@ -493,11 +619,13 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                                 : "연동됨 · 사용 가능"
                               : pendingItem
                                 ? "로그인 완료 · 활성화 대기"
-                                : cliReady
-                                  ? prov === "codex"
-                                    ? "CLI 내장됨 · 로그인 필요"
-                                    : "CLI 설치됨 · 로그인 필요"
-                                  : "공식 CLI 미설치"}
+                                : blockedItem
+                                  ? "로그인됨 · 확인 필요"
+                                  : cliReady
+                                    ? prov === "codex"
+                                      ? "CLI 내장됨 · 로그인 필요"
+                                      : "CLI 설치됨 · 로그인 필요"
+                                    : "공식 CLI 미설치"}
                           </small>
                         </div>
                       </div>
@@ -539,6 +667,14 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                               {isConnecting ? "연결 중…" : "추가"}
                             </button>
                           </>
+                        ) : blockedItem ? (
+                          <button
+                            className="secondary"
+                            disabled={waiting}
+                            onClick={() => choose(blockedItem.accountId)}
+                          >
+                            상세 보기
+                          </button>
                         ) : (
                           <button
                             className="primary"
@@ -559,7 +695,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   <Sparkles />
                   PC CLI 자동 감지·동기화
                 </button>
-                {pool.some((item) => item.signedIn && !item.reason && !item.confirmed) && (
+                {pendingItems.length > 0 && (
                   <button className="primary" disabled={disabled || poolBusy} onClick={confirmAll}>
                     <Check />
                     대기 계정 모두 활성화
@@ -1050,6 +1186,22 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   }
                 />
               </div>
+              {currentPendingConfirm && (
+                <div className="login-ready-banner">
+                  <div>
+                    <strong>{current.name} 로그인 완료!</strong>
+                    <p>활성화하면 즉시 이 앱 안에서 대화를 시작합니다.</p>
+                  </div>
+                  <button
+                    className="primary"
+                    disabled={disabled}
+                    onClick={() => confirmAndUse(current.id)}
+                  >
+                    <Check size={15} />
+                    활성화하고 앱에서 바로 시작
+                  </button>
+                </div>
+              )}
               {provider === "codex" && (
                 <div className="codex-subscription">
                   <h4>앱에서 직접 대화 및 자동 전환 연동</h4>
@@ -1071,7 +1223,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                       ))}
                     </div>
                   )}
-                  {waiting && !authorizing && <p role="status">계정 확인 중…</p>}
+                  {(waiting || probing) && !authorizing && <p role="status">계정 확인 중…</p>}
                   {usage?.reason && <p role="status">{usage.reason}</p>}
                   <div className="account-actions">
                     {authorizing ? (
@@ -1083,7 +1235,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                       </button>
                     ) : (
                       <button
-                        className="secondary"
+                        className={usage?.signedIn ? "secondary" : "primary"}
                         disabled={disabled}
                         onClick={() => inspect(usage?.signedIn ? "logout" : "login")}
                       >
@@ -1119,132 +1271,138 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   )}
                 </div>
               )}
-              {(provider === "claude" || provider === "gemini" || provider === "command") && (
-                <div className="codex-subscription">
-                  <h4>앱에서 직접 대화 및 자동 전환 연동 (공식 로컬 CLI)</h4>
-                  <p>
-                    {provider === "claude"
-                      ? "PC의 공식 Claude Code CLI(claude)를 연결하면 채팅·파일 편집·도구·MCP·Skills가 모두 Agentrick 안에서 실행됩니다. Agentrick은 토큰을 읽거나 저장하지 않습니다."
-                      : provider === "gemini"
-                        ? "PC의 공식 Antigravity CLI(agy) 또는 Gemini CLI(gemini)를 연결하면 채팅·코드 작업·변경 Diff가 모두 Agentrick 안에서 실행됩니다."
-                        : "PC의 공식 Command Code 로컬 CLI(cmd / Windows는 cmdc)를 시간당 클라우드 과금 없이 Agentrick 안에서 바로 실행합니다."}
-                  </p>
-                  {usage?.signedIn && (
-                    <div className="usage-row">
-                      <b>
-                        {usage.label}
-                        {usage.plan ? ` · ${usage.plan}` : ""}
-                        {usage.cliFlavor ? ` (${usage.cliFlavor})` : ""}
-                      </b>
-                      {usage.remaining?.map((n, i) => (
-                        <div key={i}>
-                          {usageRange(usage.durations?.[i], i)} · {n}% 남음
-                          {usage.resets?.[i] ? " · " + formatTime(usage.resets[i]) + " 갱신" : ""}
-                          <progress max={100} value={n} />
-                        </div>
-                      ))}
-                      {usage.cooldownUntil && usage.cooldownUntil > Date.now() / 1000 && (
-                        <div>한도 소진 · {formatTime(usage.cooldownUntil)} 갱신 예정</div>
-                      )}
-                    </div>
-                  )}
-                  {waiting && !authorizing && (
-                    <p role="status">
-                      {installingCli === provider
-                        ? "공식 CLI를 설치하는 중입니다… (네트워크 속도에 따라 1~2분 걸릴 수 있습니다)"
-                        : "CLI 상태 확인 중…"}
-                    </p>
-                  )}
-                  {usage?.reason && <p role="status">{usage.reason}</p>}
-                  <div className="account-actions">
-                    {(usage?.cliInstalled === false ||
-                      (caps &&
-                        (provider === "gemini"
-                          ? caps.clis.gemini.flavor !== "agy"
-                          : !caps.clis[provider].installed))) && (
-                      <button
-                        className={
-                          provider === "gemini" && caps?.clis.gemini.installed ? "secondary" : "primary"
-                        }
-                        disabled={disabled}
-                        onClick={() => installCli(provider)}
-                      >
-                        <Download />
-                        {installingCli === provider
-                          ? "공식 CLI 설치 중…"
-                          : provider === "claude"
-                            ? "Claude CLI 공식 설치"
-                            : provider === "command"
-                              ? "Command Code CLI 공식 설치"
-                              : "Antigravity CLI(agy) 공식 설치"}
-                      </button>
-                    )}
-                    {(provider === "claude" ||
-                      provider === "command" ||
-                      usage?.cliFlavor === "agy" ||
-                      caps?.clis.gemini.flavor === "agy") &&
-                      (authorizing ? (
-                        <button
-                          className="secondary"
-                          onClick={() => void call("cli_account", selected, "cancel")}
-                        >
-                          로그인 취소
-                        </button>
-                      ) : (
-                        <button
-                          className="secondary"
-                          disabled={disabled}
-                          onClick={() => inspect(usage?.signedIn ? "logout" : "login")}
-                        >
-                          {usage?.signedIn
-                            ? "CLI 로그아웃"
-                            : provider === "claude"
-                              ? "Claude CLI 로그인"
-                              : provider === "command"
-                                ? "로컬 CLI 로그인"
-                                : "Antigravity CLI 로그인"}
-                        </button>
-                      ))}
-                    <button className="secondary" disabled={disabled} onClick={() => inspect("status")}>
-                      CLI 연결 확인
-                    </button>
-                  </div>
-                  {usage?.signedIn && !usage.reason && (
-                    <label className="inline">
-                      <input
-                        type="checkbox"
-                        checked={usage.confirmed}
-                        disabled={disabled}
-                        onChange={(e) => inspect(e.target.checked ? "confirm" : "revoke")}
-                      />
+              {(provider === "claude" || provider === "gemini" || provider === "command") && (() => {
+                const needsInstall =
+                  usage?.cliInstalled === false ||
+                  Boolean(
+                    caps &&
+                      (provider === "gemini"
+                        ? caps.clis.gemini.flavor !== "agy"
+                        : !caps.clis[provider].installed),
+                  )
+                const canCliLogin =
+                  provider === "claude" ||
+                  provider === "command" ||
+                  usage?.cliFlavor === "agy" ||
+                  caps?.clis.gemini.flavor === "agy"
+                return (
+                  <div className="codex-subscription">
+                    <h4>앱에서 직접 대화 및 자동 전환 연동 (공식 로컬 CLI)</h4>
+                    <p>
                       {provider === "claude"
-                        ? "Claude Settings → Usage에서 추가 사용량(Usage credits)을 껐습니다. 앱 내 사용 및 자동 전환에 포함합니다."
-                        : provider === "command"
-                          ? "Command Code 로컬 CLI(무료·구독 티어)로만 실행하며 시간당 Cloud 과금은 사용하지 않습니다."
-                          : "Antigravity / Gemini CLI의 인증 및 과금·한도 설정을 확인했습니다. 앱 내 사용 및 자동 전환에 포함합니다."}
-                    </label>
-                  )}
-                  {currentReadyDirect && (
+                        ? "PC의 공식 Claude Code CLI(claude)를 연결하면 채팅·파일 편집·도구·MCP·Skills가 모두 Agentrick 안에서 실행됩니다. Agentrick은 토큰을 읽거나 저장하지 않습니다."
+                        : provider === "gemini"
+                          ? "PC의 공식 Antigravity CLI(agy) 또는 Gemini CLI(gemini)를 연결하면 채팅·코드 작업·변경 Diff가 모두 Agentrick 안에서 실행됩니다."
+                          : "PC의 공식 Command Code 로컬 CLI(cmd / Windows는 cmdc)를 시간당 클라우드 과금 없이 Agentrick 안에서 바로 실행합니다."}
+                    </p>
+                    {usage?.signedIn && (
+                      <div className="usage-row">
+                        <b>
+                          {usage.label}
+                          {usage.plan ? ` · ${usage.plan}` : ""}
+                          {usage.cliFlavor ? ` (${usage.cliFlavor})` : ""}
+                        </b>
+                        {usage.remaining?.map((n, i) => (
+                          <div key={i}>
+                            {usageRange(usage.durations?.[i], i)} · {n}% 남음
+                            {usage.resets?.[i] ? " · " + formatTime(usage.resets[i]) + " 갱신" : ""}
+                            <progress max={100} value={n} />
+                          </div>
+                        ))}
+                        {usage.cooldownUntil && usage.cooldownUntil > Date.now() / 1000 && (
+                          <div>한도 소진 · {formatTime(usage.cooldownUntil)} 갱신 예정</div>
+                        )}
+                      </div>
+                    )}
+                    {(waiting || probing) && !authorizing && (
+                      <p role="status">
+                        {installingCli === provider
+                          ? "공식 CLI를 설치하는 중입니다… (네트워크 속도에 따라 1~2분 걸릴 수 있습니다)"
+                          : "CLI 상태 확인 중…"}
+                      </p>
+                    )}
+                    {usage?.reason && <p role="status">{usage.reason}</p>}
                     <div className="account-actions">
-                      <button className="primary" disabled={disabled} onClick={() => select(selected, true)}>
-                        이 계정으로 앱에서 바로 대화
-                      </button>
-                      <button className="secondary" disabled={disabled} onClick={() => choose(AUTO_TAB)}>
-                        <ArrowRightLeft />
-                        자동 전환 순서 보기
+                      {needsInstall && (
+                        <button
+                          className={
+                            provider === "gemini" && caps?.clis.gemini.installed ? "secondary" : "primary"
+                          }
+                          disabled={disabled}
+                          onClick={() => installCli(provider)}
+                        >
+                          <Download />
+                          {installingCli === provider
+                            ? "공식 CLI 설치 중…"
+                            : provider === "claude"
+                              ? "Claude CLI 공식 설치"
+                              : provider === "command"
+                                ? "Command Code CLI 공식 설치"
+                                : "Antigravity CLI(agy) 공식 설치"}
+                        </button>
+                      )}
+                      {canCliLogin &&
+                        (authorizing ? (
+                          <button
+                            className="secondary"
+                            onClick={() => void call("cli_account", selected, "cancel")}
+                          >
+                            로그인 취소
+                          </button>
+                        ) : (
+                          <button
+                            className={!usage?.signedIn && !needsInstall ? "primary" : "secondary"}
+                            disabled={disabled}
+                            onClick={() => inspect(usage?.signedIn ? "logout" : "login")}
+                          >
+                            {usage?.signedIn
+                              ? "CLI 로그아웃"
+                              : provider === "claude"
+                                ? "Claude CLI 로그인"
+                                : provider === "command"
+                                  ? "로컬 CLI 로그인"
+                                  : "Antigravity CLI 로그인"}
+                          </button>
+                        ))}
+                      <button className="secondary" disabled={disabled} onClick={() => inspect("status")}>
+                        CLI 연결 확인
                       </button>
                     </div>
-                  )}
-                </div>
-              )}
-              <div className="external-ref">
-                <small className="external-ref-label">
-                  참고 · 공식 웹사이트 (과금·사용량 설정 확인용, 앱 연결은 위 CLI 버튼 사용)
-                </small>
+                    {usage?.signedIn && !usage.reason && (
+                      <label className="inline">
+                        <input
+                          type="checkbox"
+                          checked={usage.confirmed}
+                          disabled={disabled}
+                          onChange={(e) => inspect(e.target.checked ? "confirm" : "revoke")}
+                        />
+                        {provider === "claude"
+                          ? "Claude Settings → Usage에서 추가 사용량(Usage credits)을 껐습니다. 앱 내 사용 및 자동 전환에 포함합니다."
+                          : provider === "command"
+                            ? "Command Code 로컬 CLI(무료·구독 티어)로만 실행하며 시간당 Cloud 과금은 사용하지 않습니다."
+                            : "Antigravity / Gemini CLI의 인증 및 과금·한도 설정을 확인했습니다. 앱 내 사용 및 자동 전환에 포함합니다."}
+                      </label>
+                    )}
+                    {currentReadyDirect && (
+                      <div className="account-actions">
+                        <button className="primary" disabled={disabled} onClick={() => select(selected, true)}>
+                          이 계정으로 앱에서 바로 대화
+                        </button>
+                        <button className="secondary" disabled={disabled} onClick={() => choose(AUTO_TAB)}>
+                          <ArrowRightLeft />
+                          자동 전환 순서 보기
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )
+              })()}
+              <details className="external-ref-details">
+                <summary>참고 · 공식 웹사이트 및 과금·사용량 설정 페이지 (앱 연결용 아님)</summary>
                 <div className="account-actions">
                   <button className="secondary" disabled={waiting} onClick={() => page(current, "login")}>
                     <Globe />
-                    공식 로그인 <ArrowUpRight />
+                    공식 웹 페이지 열기 <ArrowUpRight />
                   </button>
                   <button className="secondary" disabled={waiting} onClick={() => page(current, "usage")}>
                     {provider === "gemini" ? "요금 안내" : "사용량 설정"}
@@ -1260,7 +1418,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                     <BookOpen />
                   </button>
                 </div>
-              </div>
+              </details>
               <p>
                 로그인 상태와 로그아웃은 공식 CLI 또는 공식 사이트에서 관리하세요. Agentrick은 비밀번호나
                 로그인 토큰을 읽지 않습니다.
@@ -1277,12 +1435,6 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
             </div>
           )}
           {busy && <p>실행이 끝나면 계정을 전환할 수 있습니다.</p>}
-          {status && (
-            <div role="status" className="account-feedback">
-              {status}
-            </div>
-          )}
-          <ErrorLine text={error} />
         </div>
       </div>
       <footer>
@@ -1311,7 +1463,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                 onClick={() => select(current.id, false)}
               >
                 {session.cloudAccount === current.id && !session.direct
-                  ? "공식 웹 세션 유지"
+                  ? "외부 웹 보조 모드 유지"
                   : "공식 클라우드 선택"}
               </button>
             )}
@@ -1329,7 +1481,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
               <button
                 className="primary"
                 disabled={disabled}
-                onClick={() => inspect("confirm", current.id)}
+                onClick={() => confirmAndUse(current.id)}
               >
                 활성화하고 앱에서 사용
               </button>

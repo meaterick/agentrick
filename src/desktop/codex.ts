@@ -45,7 +45,12 @@ export function codexEnv(home: string) {
   return env
 }
 
-export async function connectCodex(executable: string, home: string, signal: AbortSignal): Promise<Rpc> {
+export async function connectCodex(
+  executable: string,
+  home: string,
+  signal: AbortSignal,
+  agentCapable = false,
+): Promise<Rpc> {
   signal.throwIfAborted()
   const cwd = path.join(home, "chat")
   mkdirSync(cwd, { recursive: true, mode: 0o700 })
@@ -56,24 +61,31 @@ export async function connectCodex(executable: string, home: string, signal: Abo
       flag: "wx",
       mode: 0o600,
     })
-  const settings = [
-    'forced_login_method="chatgpt"',
-    'cli_auth_credentials_store="keyring"',
-    'model_provider="openai"',
-    'web_search="disabled"',
-    'sandbox_mode="read-only"',
-    'approval_policy="never"',
-    ...[
-      "apps",
-      "image_generation",
-      "shell_tool",
-      "unified_exec",
-      "multi_agent",
-      "code_mode",
-      "memories",
-      "shell_snapshot",
-    ].map((k) => "features." + k + "=false"),
-  ]
+  const settings = agentCapable
+    ? [
+        'forced_login_method="chatgpt"',
+        'cli_auth_credentials_store="keyring"',
+        'model_provider="openai"',
+        'approval_policy="never"',
+      ]
+    : [
+        'forced_login_method="chatgpt"',
+        'cli_auth_credentials_store="keyring"',
+        'model_provider="openai"',
+        'web_search="disabled"',
+        'sandbox_mode="read-only"',
+        'approval_policy="never"',
+        ...[
+          "apps",
+          "image_generation",
+          "shell_tool",
+          "unified_exec",
+          "multi_agent",
+          "code_mode",
+          "memories",
+          "shell_snapshot",
+        ].map((k) => "features." + k + "=false"),
+      ]
   const child = spawn(
     executable,
     ["app-server", "--listen", "stdio://", ...settings.flatMap((s) => ["-c", s])],
@@ -114,7 +126,7 @@ export async function connectCodex(executable: string, home: string, signal: Abo
     try {
       const msg = JSON.parse(line)
       if (msg.method && msg.id != null) {
-        // This client only supports chat. Never grant tool or file approvals.
+        // Never grant interactive approval popups silently; approvalPolicy="never" handles policy.
         send({ id: msg.id, error: { code: -32601, message: "Operation not supported" } })
         return
       }
@@ -122,9 +134,19 @@ export async function connectCodex(executable: string, home: string, signal: Abo
       const waiter = pending.get(key)
       if (waiter) {
         pending.delete(key)
-        if (msg.error)
-          waiter.reject(new Error("Codex가 요청을 거절했습니다. 로그인, 구독 상태와 사용 한도를 확인하세요."))
-        else waiter.resolve(msg.method ? msg.params : msg.result)
+        if (msg.error) {
+          const detail =
+            typeof msg.error?.message === "string"
+              ? redact(msg.error.message).replace(/\s+/g, " ").trim().slice(0, 220)
+              : ""
+          waiter.reject(
+            new Error(
+              detail
+                ? `Codex가 요청을 거절했습니다: ${detail}`
+                : "Codex가 요청을 거절했습니다. 로그인, 구독 상태와 사용 한도를 확인하세요.",
+            ),
+          )
+        } else waiter.resolve(msg.method ? msg.params : msg.result)
       }
       if (msg.method) listener(msg)
     } catch {
@@ -156,7 +178,7 @@ export async function connectCodex(executable: string, home: string, signal: Abo
   }
   try {
     await rpc.call("initialize", {
-      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.4.0" },
+      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.5.1" },
       capabilities: { experimentalApi: false },
     })
     send({ method: "initialized", params: {} })
@@ -265,7 +287,7 @@ export function runCodexCloud(executable: string): CloudCli {
       child.stdin?.end(prompt)
     })
 }
-type Factory = (home: string, signal: AbortSignal) => Promise<Rpc>
+type Factory = (home: string, signal: AbortSignal, agentCapable?: boolean) => Promise<Rpc>
 export class Subscriptions {
   private cloud?: CloudCli
   private create: Factory
@@ -295,6 +317,7 @@ export class Subscriptions {
     task: (rpc: Rpc, home: string, signal: AbortSignal) => Promise<T>,
     timeout: number,
     signal?: AbortSignal,
+    agentCapable = false,
   ) {
     check(
       /^[a-f0-9]{32}$/.test(key) && this.store.get("accounts", key).provider === "codex",
@@ -310,7 +333,7 @@ export class Subscriptions {
     let rpc: Rpc | undefined
     try {
       const home = path.join(this.root, "codex", key)
-      rpc = await this.create(home, controller.signal)
+      rpc = await this.create(home, controller.signal, agentCapable)
       return await task(rpc, home, controller.signal)
     } catch (e) {
       if (controller.signal.aborted) throw controller.signal.reason
@@ -602,6 +625,7 @@ export class Subscriptions {
       logout: (account) => this.account(account.id, "logout"),
       turn: async (options) => {
         const key = options.account.id
+        const mode = options.agentMode ?? "auto"
         return this.run(
           key,
           async (rpc) => {
@@ -630,7 +654,6 @@ export class Subscriptions {
             if (options.expectedIdentity && options.expectedIdentity !== groupIdentity) {
               throw new SessionExpiredError("로그인 계정이 변경되었습니다.")
             }
-            const mode = options.agentMode ?? "auto"
             const workspaceCwd = mode !== "chat" && options.cwd ? directory(options.cwd) : undefined
             const sandbox =
               mode === "full-auto"
@@ -652,7 +675,8 @@ export class Subscriptions {
                     }
                   : { type: "readOnly" as const, networkAccess }
             const configOverrides: Record<string, unknown> = {}
-            if (options.webSearch !== false && mode !== "chat") configOverrides.web_search = true
+            if (options.webSearch !== false && mode !== "chat") configOverrides.web_search = "live"
+            else configOverrides.web_search = "disabled"
 
             const previous = options.sessionId
             let thread: string
@@ -792,6 +816,7 @@ export class Subscriptions {
           },
           600000,
           options.signal,
+          mode !== "chat",
         )
       },
       close: () => this.close(),

@@ -75,6 +75,7 @@ export interface RouterOptions {
   confirmInstall?: (spec: CliInstallSpec) => Promise<boolean>
   installCli?: (provider: InstallableProvider, signal: AbortSignal) => Promise<CliInstallResult>
   onNotify?: (title: string, body: string) => void
+  openUrl?: (url: string) => Promise<void>
 }
 
 export class ProviderRouter {
@@ -97,9 +98,9 @@ export class ProviderRouter {
     this.codexBinary = opts?.codexBinary
     this.adapters = {
       codex: opts?.codexAdapter ?? codex.asAdapter(),
-      claude: opts?.claude ?? new ClaudeCliAdapter(runtime.store, runtime.data),
-      gemini: opts?.gemini ?? new GeminiCliAdapter(runtime.store, runtime.data),
-      command: opts?.command ?? new CommandCodeCliAdapter(runtime.store, runtime.data),
+      claude: opts?.claude ?? new ClaudeCliAdapter(runtime.store, runtime.data, { openUrl: opts?.openUrl }),
+      gemini: opts?.gemini ?? new GeminiCliAdapter(runtime.store, runtime.data, { openUrl: opts?.openUrl }),
+      command: opts?.command ?? new CommandCodeCliAdapter(runtime.store, runtime.data, { openUrl: opts?.openUrl }),
     }
     this.defaultBrowser = opts?.defaultBrowser ?? (() => "edge")
     this.retryDelayMs = opts?.retryDelayMs ?? 300
@@ -386,7 +387,10 @@ export class ProviderRouter {
   private maybeActivateAutoSwitch(sessionId?: string, allowNonEmpty = false): boolean {
     if (!sessionId || this.getFailover().autoActivateFailover === false) return false
     const session = this.store.find("sessions", sessionId)
-    if (!session || session.autoSwitch || session.cloudAccount) return false
+    // Upgrade fresh/local or legacy external-web sessions (cloudAccount && !direct) into
+    // in-app auto-switch once an eligible direct account is ready, while respecting an
+    // explicitly pinned in-app direct account (session.cloudAccount && session.direct).
+    if (!session || session.autoSwitch || (session.cloudAccount && session.direct)) return false
     if (this.store.runs(session.id).some((r) => active.has(r.state) || r.state === "attention")) return false
     if (!allowNonEmpty && this.store.latestSeq(session.id) > 0) return false
     const linked = new Set(this.getFailover().order)
@@ -397,7 +401,10 @@ export class ProviderRouter {
       return !!cached?.signedIn && cached.confirmed && !cached.reason && !this.activeCooldown(id, nowSec)
     })
     if (!hasEligible) return false
-    this.store.put("sessions", { ...session, autoSwitch: true })
+    const next = { ...session, autoSwitch: true }
+    delete next.cloudAccount
+    delete next.direct
+    this.store.put("sessions", next)
     return true
   }
 
@@ -421,16 +428,31 @@ export class ProviderRouter {
         idx++
         name = `${base} ${idx}`
       }
+      const needsHostCli =
+        (provider === "claude" || provider === "gemini" || provider === "command") &&
+        !existing.some((a) => a.hostCli)
       account = {
         id: uid(),
         provider,
         name,
         browser: this.defaultBrowser(),
+        ...(needsHostCli ? { hostCli: true } : {}),
       }
       this.store.put("accounts", account)
       created = true
     }
-    const status = await this.accountAction(account.id, "login")
+    let status: Subscription
+    if (provider !== "codex") {
+      const probed = await this.accountAction(account.id, "status")
+      if (probed.signedIn && !probed.reason) {
+        this.ensureLinked(account.id)
+        status = probed
+      } else {
+        status = await this.accountAction(account.id, "login")
+      }
+    } else {
+      status = await this.accountAction(account.id, "login")
+    }
     const activatedSession =
       status.signedIn && status.confirmed && !status.reason
         ? this.maybeActivateAutoSwitch(sessionId, true)

@@ -177,13 +177,17 @@ export class RemoteControlManager {
     )
     const args = provider === "claude" ? ["remote-control"] : ["remote-control", "start"]
     const target = resolveSpawnTarget(binary, args)
-    const env = provider === "claude" ? claudeEnv(undefined, false) : geminiEnv(undefined, true)
+    const env = {
+      ...(provider === "claude" ? claudeEnv(undefined, false) : geminiEnv(undefined, true)),
+      ...(target.envPatch ?? {}),
+    }
 
     const child = spawn(target.command, target.args, {
       cwd,
       env,
       shell: false,
       windowsHide: true,
+      windowsVerbatimArguments: target.verbatim,
       stdio: ["ignore", "pipe", "pipe"],
     })
     const state: RemoteControlState = {

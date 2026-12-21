@@ -328,7 +328,7 @@ test(
       "bin",
       win ? "codex.exe" : "codex",
     )
-    const rpc = await connectCodex(file, path.join(folder, "profile"), AbortSignal.timeout(20000))
+    const rpc = await connectCodex(file, path.join(folder, "profile"), AbortSignal.timeout(20000), true)
     try {
       const raw = (await rpc.call("account/read", { refreshToken: false })) as { account: unknown }
       assert.equal(raw.account, null)
@@ -338,6 +338,15 @@ test(
       assert.deepEqual(await rpc.call("account/login/cancel", { loginId: login.loginId }), {
         status: "canceled",
       })
+      // Regression test: Codex app-server expects string web_search ("live" | "cached" | "disabled"),
+      // rejecting boolean web_search: true with -32600 invalid configuration.
+      const started = (await rpc.call("thread/start", {
+        cwd: folder,
+        approvalPolicy: "never",
+        sandbox: "workspace-write",
+        config: { web_search: "live" },
+      })) as { thread?: { id?: string } }
+      assert.ok(typeof started.thread?.id === "string" && started.thread.id.length > 0)
     } finally {
       await rpc.close()
     }

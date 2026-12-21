@@ -88,18 +88,21 @@ export class CloudProfiles {
       "계정 별칭을 1~30자로 입력하세요.",
     )
     const name = clean(alias.trim())
+    const existing = this.local.store.list("accounts")
     check(
-      !this.local.store
-        .list("accounts")
-        .some((a) => a.provider === provider && a.name.toLowerCase() === name.toLowerCase()),
+      !existing.some((a) => a.provider === provider && a.name.toLowerCase() === name.toLowerCase()),
       "이 서비스에 이미 등록한 별칭입니다.",
     )
+    const needsHostCli =
+      (provider === "claude" || provider === "gemini" || provider === "command") &&
+      !existing.some((a) => a.provider === provider && a.hostCli)
     const account: WebAccount = {
       id: uid(),
       provider,
       name,
       browser,
       ...(isolatedBrowser && browser !== "default" ? { isolatedBrowser: true } : {}),
+      ...(needsHostCli ? { hostCli: true } : {}),
     }
     this.local.store.put("accounts", account)
     return account

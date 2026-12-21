@@ -16,6 +16,7 @@ import {
   GeminiCliAdapter,
   SessionExpiredError,
   cliInstallSpec,
+  extractTrustedAuthUrl,
   installOfficialCli,
   isWindowsSystemCmd,
   parseAgyStreamLine,
@@ -25,6 +26,7 @@ import {
   parseCommandCodeStatus,
   parseCommandCodeStreamLine,
   parseGeminiStreamLine,
+  resolveSpawnTarget,
   type ProviderAdapter,
   type ProviderToolEvent,
   type ProviderTurnOptions,
@@ -1305,7 +1307,7 @@ test("Codex workspace-write + web_search + item events, git handoff state, and s
   })
   assert.equal(startParams.sandbox, "workspace-write")
   assert.equal(startParams.cwd, workspace)
-  assert.deepEqual(startParams.config, { web_search: true })
+  assert.deepEqual(startParams.config, { web_search: "live" })
   assert.equal(turnParams.effort, "high")
   assert.equal((turnParams.sandboxPolicy as { type: string }).type, "workspaceWrite")
   assert.ok(codexTools.some((t) => t.tool === "Bash" && t.summary.includes("npm test")))
@@ -1824,6 +1826,190 @@ test("all 4 AIs work directly in-app with workspace file diffs, read_folder_file
   assert.ok(calls.at(-1)?.prompt.includes("Analyze 모듈 구조 briefly."))
   assert.equal(app.read_folder_file(repoRes.id, "report.txt").content, "Gemini took over directly in-app.")
 })
+
+test("Windows .cmd shim resolution prevents spawn EINVAL and validates trusted OAuth URLs", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "agentrick win-shim "))
+  t.after(() => rmSync(dir, { force: true, recursive: true, maxRetries: 5 }))
+
+  // Tier 1: Scoop / native .exe wrapper inside .cmd shim
+  const nativeExe = path.join(dir, "claude-real.exe")
+  writeFileSync(nativeExe, "MZ")
+  const exeShim = path.join(dir, "claude.cmd")
+  writeFileSync(exeShim, `@echo off\r\n"%~dp0\\claude-real.exe" %*\r\n`)
+  const t1 = resolveSpawnTarget(exeShim, ["auth", "status"], { platform: "win32" })
+  assert.equal(t1.command, nativeExe)
+  assert.deepEqual(t1.args, ["auth", "status"])
+  assert.equal(t1.verbatim, undefined)
+
+  // Tier 2: npm .js shim with system node AND Electron ELECTRON_RUN_AS_NODE fallback
+  const pkgDir = path.join(dir, "node_modules", "@anthropic-ai", "claude-code")
+  mkdirSync(pkgDir, { recursive: true })
+  const cliJs = path.join(pkgDir, "cli.js")
+  writeFileSync(cliJs, "console.log('ok')\n")
+  const npmShim = path.join(dir, "claude-npm.cmd")
+  writeFileSync(
+    npmShim,
+    `@ECHO off\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n)\r\n"%_prog%" "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n`,
+  )
+  const t2Node = resolveSpawnTarget(npmShim, ["auth", "login", "--claudeai"], {
+    platform: "win32",
+    nodeBinary: "C:\\Program Files\\nodejs\\node.exe",
+  })
+  assert.equal(t2Node.command, "C:\\Program Files\\nodejs\\node.exe")
+  assert.deepEqual(t2Node.args, [cliJs, "auth", "login", "--claudeai"])
+  assert.equal(t2Node.envPatch, undefined)
+
+  const t2Electron = resolveSpawnTarget(npmShim, ["auth", "login"], {
+    platform: "win32",
+    nodeBinary: null,
+    electron: true,
+  })
+  assert.equal(t2Electron.command, process.execPath)
+  assert.deepEqual(t2Electron.args, [cliJs, "auth", "login"])
+  assert.deepEqual(t2Electron.envPatch, { ELECTRON_RUN_AS_NODE: "1" })
+
+  // Tier 3: Unrecognized .cmd shim falls back safely to cmd.exe /d /s /c with verbatim args
+  const customShim = path.join(dir, "custom.cmd")
+  writeFileSync(customShim, "@echo off\r\necho custom\r\n")
+  const t3 = resolveSpawnTarget(customShim, ["auth", "status"], { platform: "win32", nodeBinary: null })
+  assert.match(t3.command, /cmd\.exe$/i)
+  assert.equal(t3.verbatim, true)
+  assert.equal(t3.args[0], "/d")
+  assert.equal(t3.args[1], "/s")
+  assert.equal(t3.args[2], "/c")
+  assert.ok(t3.args[3].includes(customShim))
+
+  // Tier 3 rejects shell metacharacters strictly
+  assert.throws(
+    () => resolveSpawnTarget(customShim, ["auth", "status & calc.exe"], { platform: "win32", nodeBinary: null }),
+    /안전하지 않은 문자/,
+  )
+
+  // Trusted OAuth URL extraction allows official origins and blocks untrusted/insecure origins
+  assert.equal(
+    extractTrustedAuthUrl("Open https://claude.ai/oauth/authorize?code=123 to continue."),
+    "https://claude.ai/oauth/authorize?code=123",
+  )
+  assert.equal(
+    extractTrustedAuthUrl("Visit https://accounts.google.com/o/oauth2/auth?client=abc"),
+    "https://accounts.google.com/o/oauth2/auth?client=abc",
+  )
+  assert.equal(extractTrustedAuthUrl("Visit https://evil.example.com/oauth"), undefined)
+  assert.equal(extractTrustedAuthUrl("Visit http://claude.ai/oauth"), undefined)
+  assert.equal(extractTrustedAuthUrl("Visit https://user:pass@claude.ai/oauth"), undefined)
+})
+
+test("ClaudeCliAdapter uses --claudeai login with fallback, consistent CLAUDE_CONFIG_DIR, and upgrades legacy web sessions", async (t) => {
+  const folder = mkdtempSync(path.join(tmpdir(), "agentrick claude-fix "))
+  const app = new Runtime(folder)
+  const { host } = makeHost()
+  const profiles = new CloudProfiles(app, host)
+  t.after(async () => {
+    await app.close()
+    rmSync(folder, { force: true, recursive: true, maxRetries: 5 })
+  })
+
+  // First Claude account created via CloudProfiles gets hostCli: true automatically
+  const first = profiles.add("claude", "Claude Code 1", "edge")
+  assert.equal(first.hostCli, true)
+
+  // Parse Claude auth status even when CLI prints warning lines around JSON
+  const parsed = parseClaudeAuthStatus(
+    "Warning: experimental flag\n{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"dev@example.com\",\"subscriptionType\":\"pro\"}\nDone.",
+    first.id,
+  )
+  assert.equal(parsed.status.signedIn, true)
+  assert.equal(parsed.status.plan, "pro")
+
+  // Simulate Claude CLI where --claudeai is unsupported -> adapter falls back cleanly to plain auth login
+  // and keeps CLAUDE_CONFIG_DIR undefined consistently across inspect, login, and turn for hostCli accounts.
+  const seenCalls: { args: string[]; configDir?: string }[] = []
+  let loggedIn = false
+  const adapter = new ClaudeCliAdapter(app.store, app.data, {
+    findBinary: () => "/fake/claude",
+    exec: async (_bin, args, opts) => {
+      seenCalls.push({ args: [...args], configDir: opts.env?.CLAUDE_CONFIG_DIR })
+      if (args[0] === "auth" && args[1] === "status") {
+        return {
+          code: 0,
+          stdout: JSON.stringify(
+            loggedIn
+              ? { loggedIn: true, authMethod: "claude.ai", email: "dev@example.com", subscriptionType: "max" }
+              : { loggedIn: false },
+          ),
+          stderr: "",
+        }
+      }
+      if (args[0] === "auth" && args[1] === "login" && args.includes("--claudeai")) {
+        return { code: 1, stdout: "", stderr: "error: unknown option '--claudeai'" }
+      }
+      if (args[0] === "auth" && args[1] === "login") {
+        loggedIn = true
+        return { code: 0, stdout: "Login successful", stderr: "" }
+      }
+      return { code: 0, stdout: "", stderr: "" }
+    },
+    stream: async (_bin, args, opts) => {
+      seenCalls.push({ args: [...args], configDir: opts.env?.CLAUDE_CONFIG_DIR })
+      opts.onLine(JSON.stringify({ type: "result", result: "hello from claude", session_id: "sess_1" }))
+      return { code: 0, stderr: "" }
+    },
+  })
+
+  const loginRes = await adapter.login(first, AbortSignal.timeout(5000))
+  assert.equal(loginRes.status.signedIn, true)
+  assert.equal(loginRes.status.plan, "max")
+  assert.ok(seenCalls.some((c) => c.args.join(" ") === "auth login --claudeai"))
+  assert.ok(seenCalls.some((c) => c.args.join(" ") === "auth login"))
+
+  // Legacy external-web session (cloudAccount && !direct) upgrades cleanly into autoSwitch on confirmAllReady,
+  // and quickConnect reuses an already-signed-in host CLI without re-spawning login!
+  const sessionId = app.overview().selected
+  profiles.select(sessionId, first.id, false)
+  assert.equal(app.session(sessionId).session.cloudAccount, first.id)
+  assert.equal(app.session(sessionId).session.direct, undefined)
+
+  let loginInvocations = 0
+  const subs = new Subscriptions(app.store, app.data, async () => ({}) as Rpc, async () => {})
+  const router = new ProviderRouter(app, subs, {
+    defaultBrowser: () => "default",
+    claude: {
+      inspect: (acc, sig) => adapter.inspect(acc, sig),
+      login: async (acc, sig) => {
+        loginInvocations++
+        return adapter.login(acc, sig)
+      },
+      logout: (acc, sig) => adapter.logout(acc, sig),
+      turn: (opts) => adapter.turn(opts),
+    },
+  })
+
+  // quickConnect sees host CLI is already signed in -> skips interactive login!
+  const qc = await router.quickConnect("claude", sessionId)
+  assert.equal(qc.status.signedIn, true)
+  assert.equal(loginInvocations, 0)
+
+  // confirmAllReady confirms Claude and upgrades the legacy external-web session to autoSwitch!
+  const confirmed = await router.confirmAllReady(sessionId)
+  assert.equal(confirmed.confirmed, 1)
+  assert.equal(confirmed.activatedSession, true)
+  const updatedSession = app.session(sessionId).session
+  assert.equal(updatedSession.autoSwitch, true)
+  assert.equal(updatedSession.cloudAccount, undefined)
+
+  const turnRes = await adapter.turn({
+    account: first,
+    prompt: "hi",
+    agentMode: "auto",
+    inheritHostConfig: true,
+    signal: AbortSignal.timeout(5000),
+    onDelta: () => {},
+  })
+  assert.equal(turnRes.text, "hello from claude")
+  // Every call for first (hostCli) account used host default config (no isolated CLAUDE_CONFIG_DIR split-brain)
+  assert.ok(seenCalls.every((c) => c.configDir === undefined))
+})
+
 
 
 

@@ -216,9 +216,16 @@
 }
 .terminal-view .composer-tools {
   margin-top: 4px;
+  flex-wrap: wrap;
+  row-gap: 6px;
 }
 .terminal-view .composer-tools .divider {
   background: var(--prompt-rule);
+  flex: none;
+}
+.terminal-view .composer-tools .spacer {
+  flex: 1 1 8px;
+  min-width: 4px;
 }
 .terminal-view .context {
   width: min(var(--thread), calc(100% - 84px));
@@ -1071,6 +1078,8 @@ dialog.wide {
   margin: 0;
 }
 .composer-select {
+  width: auto;
+  flex: 0 0 auto;
   height: 28px;
   padding: 0 8px;
   border-radius: 8px;
@@ -1141,7 +1150,9 @@ dialog.wide {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: 260px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 250px;
 }
 .ai-picker-icon {
   color: var(--terminal-accent);
@@ -1149,7 +1160,9 @@ dialog.wide {
 }
 .ai-picker {
   font-weight: 600;
-  max-width: 230px;
+  min-width: 112px;
+  max-width: 220px;
+  width: auto;
   text-overflow: ellipsis;
 }
 .home-connect-strip {
@@ -1182,18 +1195,63 @@ dialog.wide {
   font-size: 11.5px;
   border-radius: 5px;
 }
-.external-ref {
+.top-feedback {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 6px;
+}
+.top-feedback .account-feedback {
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: #ebf7f0;
+  border: 1px solid #9fd4b6;
+  color: #155c39;
+  font-weight: 500;
+}
+.login-ready-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid #72bd94;
+  background: #e9f7ef;
+}
+.login-ready-banner strong {
+  display: block;
+  font-size: 13.5px;
+  color: #135535;
+}
+.login-ready-banner p {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: #216342;
+}
+.login-ready-banner .primary {
+  background: #1f7a4c;
+  color: #fff;
+  flex: none;
+}
+.login-ready-banner .primary:hover:not(:disabled) {
+  background: #17623c;
+}
+.external-ref-details {
+  padding: 9px 12px;
   border-radius: 10px;
   border: 1px dashed #d5d7cf;
   background: #fafaf7;
 }
-.external-ref-label {
-  font-size: 11.5px;
+.external-ref-details summary {
+  cursor: pointer;
+  font-size: 12px;
   color: var(--muted);
+  font-weight: 500;
+  list-style-position: inside;
+}
+.external-ref-details[open] summary {
+  margin-bottom: 9px;
 }
 /* Rich Markdown & assistant message polish */
 .terminal-view .assistant-line header {
