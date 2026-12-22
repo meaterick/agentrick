@@ -177,20 +177,48 @@ try {
     await ws.getByText("통합 자동 전환").waitFor()
     await capture(page, "workspace")
     await ws.getByTitle("작업 공간 닫기").click()
-    // Verify Occam's Razor AI Hub + in-session model picker directly in the composer
+    // Verify Occam's Razor AI Hub + unified cross-provider model picker & Claude-Code + menu
     await page.getByRole("button", { name: "AI 계정" }).click()
     await dialog.getByText("AI 연결 · 자동 전환").waitFor()
     await dialog.getByText("고급 도구 · 워크스페이스 MCP · Remote Control · 네이티브 터미널").waitFor()
+    // Add Codex FIRST, then Claude SECOND, so Codex (GPT) starts at #1 priority
+    await dialog
+      .locator(".pool-card.unlinked")
+      .filter({ hasText: "Codex" })
+      .first()
+      .getByRole("button", { name: /순서에 추가/ })
+      .click()
     await dialog
       .locator(".pool-card.unlinked")
       .filter({ hasText: "개인" })
       .getByRole("button", { name: /순서에 추가/ })
       .click()
     await dialog.getByRole("button", { name: "통합 자동 전환으로 사용" }).click()
-    const modelPicker = page.getByLabel("동작 모델 선택")
-    await modelPicker.waitFor()
-    await modelPicker.selectOption("opus")
-    assert.equal(await modelPicker.inputValue(), "opus")
+
+    // Open unified model & effort popover: ALL 4 providers' models must be selectable even with Codex #1!
+    const modelBtn = page.getByRole("button", { name: "동작 모델 선택" })
+    await modelBtn.waitFor()
+    await modelBtn.click()
+    const modelPopover = page.locator(".model-popover")
+    await modelPopover.waitFor()
+    await modelPopover.getByText("Opus (최신)").waitFor()
+    await modelPopover.getByText("GPT-6.1-Sol (기본)").waitFor()
+    await modelPopover.getByText("Gemini 4 Neon").waitFor()
+    await modelPopover.getByText("DeepSeek V3").waitFor()
+    await modelPopover.getByRole("radio", { name: "최대" }).click()
+    await capture(page, "model-popover")
+    await modelPopover.getByRole("button", { name: /Opus \(최신\)/ }).click()
+    await page.getByRole("button", { name: "동작 모델 선택" }).filter({ hasText: "Opus (최신)" }).waitFor()
+    await page.getByRole("button", { name: "동작 모델 선택" }).filter({ hasText: "최대" }).waitFor()
+
+    // Open Claude-Code '+' composer action menu and expand permission modes
+    await page.getByRole("button", { name: "작업 메뉴 열기" }).click()
+    const plusMenu = page.locator(".plus-menu")
+    await plusMenu.waitFor()
+    await plusMenu.getByRole("menuitem", { name: /권한 모드/ }).click()
+    await plusMenu.getByRole("menuitemradio", { name: /계획 · 읽기 전용/ }).waitFor()
+    await capture(page, "plus-menu")
+    await plusMenu.getByRole("menuitemradio", { name: /계획 · 읽기 전용/ }).click()
     await capture(page, "session-model")
   })
   assert.deepEqual(errors, [])

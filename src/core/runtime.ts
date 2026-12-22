@@ -162,7 +162,7 @@ export class Runtime implements Operations {
   overview() {
     return {
       selected: this.store.get("settings", "desktop").session,
-      sessions: this.store.list("sessions"),
+      sessions: this.store.listSessions(),
       accounts: this.remote ? [] : this.store.list("accounts"),
       failover: this.failoverConfig(),
       catalog,
@@ -263,6 +263,12 @@ export class Runtime implements Operations {
     const session: Session = { ...existing }
     if (Object.keys(nextModels).length) session.models = nextModels
     else delete session.models
+    if (session.autoSwitch && session.activeAccount) {
+      const activeAcc = this.store.find("accounts", session.activeAccount)
+      if (!activeAcc || activeAcc.provider !== provider) {
+        delete session.activeAccount
+      }
+    }
     this.store.put("sessions", session)
     return session
   }

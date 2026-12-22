@@ -2168,7 +2168,79 @@ test("per-session model selection overrides global models, inherits to new sessi
   assert.ok(listed.some((m) => m.id === "Orchestrator (Neon)"))
 })
 
+test("cross-provider model switch in Auto-Switch clears stale activeAccount, preserves handoff context, and exposes session updatedAt", async (t) => {
+  const folder = mkdtempSync(path.join(tmpdir(), "agentrick cross-provider-model "))
+  const app = new Runtime(folder)
+  const { host } = makeHost()
+  const profiles = new CloudProfiles(app, host)
+  t.after(async () => {
+    await app.close()
+    rmSync(folder, { force: true, recursive: true, maxRetries: 5 })
+  })
 
+  const gemini = profiles.add("gemini", "Gemini 1", "edge")
+  const claude = profiles.add("claude", "Claude 1", "edge")
+  const overview = app.overview()
+  const sessionId = overview.selected
+  assert.equal(typeof overview.sessions[0].updatedAt, "number")
+  assert.ok((overview.sessions[0].updatedAt ?? 0) > 1_700_000_000)
 
+  const seen: { provider: string; model?: string; prompt: string }[] = []
+  const router = new ProviderRouter(app, dummyCodex(app, folder), {
+    defaultBrowser: () => "edge",
+    gemini: {
+      inspect: async () => ({ identity: "id_g", status: { signedIn: true, confirmed: true, reason: "" } }),
+      login: async () => ({ identity: "id_g", status: { signedIn: true, confirmed: true, reason: "" } }),
+      logout: async () => ({ signedIn: false, confirmed: false, reason: "" }),
+      turn: async ({ model, prompt, onDelta }) => {
+        seen.push({ provider: "gemini", model, prompt })
+        onDelta("gemini done")
+        return { text: "gemini done", sessionId: "gm_1" }
+      },
+    },
+    claude: {
+      inspect: async () => ({ identity: "id_c", status: { signedIn: true, confirmed: true, reason: "" } }),
+      login: async () => ({ identity: "id_c", status: { signedIn: true, confirmed: true, reason: "" } }),
+      logout: async () => ({ signedIn: false, confirmed: false, reason: "" }),
+      turn: async ({ model, prompt, onDelta }) => {
+        seen.push({ provider: "claude", model, prompt })
+        onDelta("claude opus done")
+        return { text: "claude opus done", sessionId: "cl_1" }
+      },
+    },
+  })
+  app.engine.direct = router.direct
 
+  // Start with Gemini #1 in Auto-Switch
+  router.saveFailover({
+    ...router.getFailover(),
+    enabled: true,
+    order: [gemini.id, claude.id],
+  })
+  profiles.selectAutoSwitch(sessionId, true)
+  app.set_session_model(sessionId, "gemini", "gemini-4-neon")
 
+  const r1 = app.send(sessionId, "Start on Gemini")
+  assert.equal((await waitRun(app, sessionId, r1)).state, "complete")
+  assert.equal(seen[0].provider, "gemini")
+  assert.equal(seen[0].model, "gemini-4-neon")
+  assert.equal(app.store.get("sessions", sessionId).activeAccount, gemini.id)
+
+  // Now switch session model to Claude "opus" and prioritize Claude #1 (mirroring the unified UI model picker)
+  const updatedSession = app.set_session_model(sessionId, "claude", "opus")
+  assert.equal(updatedSession.activeAccount, undefined)
+  router.saveFailover({
+    ...router.getFailover(),
+    enabled: true,
+    order: [claude.id, gemini.id],
+  })
+
+  // Next turn runs Claude "opus" immediately AND hands off context from Gemini via pastRuns!
+  const r2 = app.send(sessionId, "Continue on Claude Opus")
+  assert.equal((await waitRun(app, sessionId, r2)).state, "complete")
+  assert.equal(seen[1].provider, "claude")
+  assert.equal(seen[1].model, "opus")
+  assert.ok(seen[1].prompt.includes("gemini done"))
+  assert.equal(app.store.get("sessions", sessionId).activeAccount, claude.id)
+  assert.ok(app.session(sessionId).events.some((e) => e.kind === "handoff"))
+})

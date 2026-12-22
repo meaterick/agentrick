@@ -237,14 +237,15 @@ function EventLine({ line, busy, inspect }: { line: Line; busy: boolean; inspect
     const lastTool = tools.at(-1)!
     const anyRunning = busy && tools.some((t) => t.body.status === "running")
     const lastSummary =
-      typeof lastTool.body.summary === "string" && lastTool.body.summary ? ` · ${lastTool.body.summary}` : ""
+      typeof lastTool.body.summary === "string" && lastTool.body.summary ? ` ${lastTool.body.summary}` : ""
     return (
       <details className="event-line agent_tool_group" open={anyRunning}>
         <summary>
-          {anyRunning ? <Loader2 size={15} className="spin" /> : <Wrench size={15} />}
+          {anyRunning ? <Loader2 size={14} className="spin" /> : <Wrench size={13} />}
           <span>
-            {profile} 작업 과정 ({tools.length}단계) — {String(lastTool.body.tool || "도구")}
-            {lastSummary}
+            {anyRunning ? "실행 중" : "실행됨"} {String(lastTool.body.tool || "도구")}
+            {tools.length > 1 ? ` 외 ${tools.length - 1}개` : ""}
+            {lastSummary ? ` ·${lastSummary}` : ""}
           </span>
           <ChevronRight size={13} />
         </summary>
@@ -254,6 +255,15 @@ function EventLine({ line, busy, inspect }: { line: Line; busy: boolean; inspect
             const summary = typeof item.body.summary === "string" ? item.body.summary : ""
             return (
               <div key={item.seq} className={"tool-step " + st}>
+                <span className="tool-icon" aria-hidden="true">
+                  {st === "running" ? (
+                    <Loader2 size={12} className="spin" />
+                  ) : st === "error" ? (
+                    <X size={12} />
+                  ) : (
+                    <Check size={12} />
+                  )}
+                </span>
                 <span className="tool-name">{String(item.body.tool || "도구")}</span>
                 {summary && <span className="tool-summary">{summary}</span>}
                 <span className="tool-state">

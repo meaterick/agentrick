@@ -68,6 +68,7 @@ export interface Session {
   cloudAccount?: string
   cloudLinks?: Record<string, string>
   models?: Partial<Record<Provider, string>>
+  updatedAt?: number
   id: string
   name: string
   resource: string

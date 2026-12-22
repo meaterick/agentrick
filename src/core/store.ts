@@ -110,6 +110,16 @@ export class Store {
       .all(kind)
       .map((row) => JSON.parse(String(row.body)))
   }
+  listSessions(): Session[] {
+    return this.db
+      .prepare("SELECT body, updated FROM records WHERE kind='sessions' ORDER BY updated DESC,rowid DESC")
+      .all()
+      .map((row) => {
+        const parsed = JSON.parse(String(row.body)) as Session
+        const updated = typeof row.updated === "number" ? Math.floor(row.updated) : parsed.updatedAt
+        return updated ? { ...parsed, updatedAt: updated } : parsed
+      })
+  }
   runs(session: string): Job[] {
     return this.db
       .prepare(
