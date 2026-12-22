@@ -7,6 +7,8 @@ import type { Runtime } from "../core/runtime.ts"
 import { uid, type CooldownRecord } from "../core/store.ts"
 import { active } from "../shared/model.ts"
 import {
+  MODEL_ID_PATTERN,
+  MODEL_PRESETS,
   providers,
   type AccountAction,
   type AccountStatus,
@@ -16,6 +18,7 @@ import {
   type CliInstallResult,
   type FailoverConfig,
   type InstallableProvider,
+  type ModelOption,
   type Provider,
   type QuickConnectResult,
   type ReasoningEffort,
@@ -84,6 +87,7 @@ export class ProviderRouter {
   private adapters: Partial<Record<Provider, ProviderAdapter>>
   private active = new Map<string, AbortController>()
   private installing = new Map<InstallableProvider, AbortController>()
+  private modelCache = new Map<Provider, { at: number; items: ModelOption[] }>()
   private remoteControl = new RemoteControlManager()
   private codexBinary?: string
   private defaultBrowser: () => Browser
@@ -188,7 +192,7 @@ export class ProviderRouter {
       const value = rawModels[key]
       if (typeof value === "string" && value.trim()) {
         const trimmed = value.trim()
-        check(/^[a-zA-Z0-9._:/-]{1,120}$/.test(trimmed), `${providers[key].name} 모델 이름을 확인하세요.`)
+        check(MODEL_ID_PATTERN.test(trimmed), `${providers[key].name} 모델 이름을 확인하세요.`)
         models[key] = trimmed
       }
     }
@@ -212,6 +216,30 @@ export class ProviderRouter {
     this.store.put("failover", { id: "default", ...config })
     this.runtime.engine.syncAutoResume()
     return config
+  }
+
+  async listModels(provider: Provider): Promise<ModelOption[]> {
+    check(DIRECT_PROVIDERS.has(provider), "지원하지 않는 서비스입니다.")
+    const cached = this.modelCache.get(provider)
+    const now = Date.now()
+    if (cached && now - cached.at < 300_000) return cached.items
+
+    const presets = MODEL_PRESETS[provider]
+    let discovered: ModelOption[] = []
+    const adapter = this.adapters[provider]
+    if (adapter?.listModels) {
+      discovered = await adapter.listModels(AbortSignal.timeout(8000)).catch(() => [])
+    }
+
+    const merged: ModelOption[] = []
+    const seen = new Set<string>()
+    for (const item of [...discovered, ...presets]) {
+      if (!item.id || seen.has(item.id)) continue
+      seen.add(item.id)
+      merged.push(item)
+    }
+    this.modelCache.set(provider, { at: now, items: merged })
+    return merged
   }
 
   ensureLinked(accountId: string) {
@@ -811,6 +839,8 @@ export class ProviderRouter {
           )
         }
 
+        const sessionModel = this.store.find("sessions", job.session)?.models?.[account.provider]
+        const selectedModel = sessionModel || config.models?.[account.provider]
         const attemptId = uid()
         let streamedThisAttempt = ""
         event("profile", {
@@ -818,6 +848,7 @@ export class ProviderRouter {
           profile: account.provider,
           accountId: account.id,
           accountName: account.name,
+          ...(selectedModel ? { model: selectedModel } : {}),
           retry,
           agentMode: effectiveMode,
           state: "running",
@@ -830,7 +861,7 @@ export class ProviderRouter {
             cwd: isAgentMode ? workspaceRoot : undefined,
             agentMode: effectiveMode,
             effort: config.effort,
-            model: config.models?.[account.provider],
+            model: selectedModel,
             webSearch: config.webSearch,
             inheritHostConfig: config.inheritHostConfig,
             sessionId: useNativeResume ? savedSession!.id : undefined,
@@ -842,6 +873,7 @@ export class ProviderRouter {
                 profile: account.provider,
                 accountId: account.id,
                 accountName: account.name,
+                ...(selectedModel ? { model: selectedModel } : {}),
                 attempt: attemptId,
                 text: chunk,
               })

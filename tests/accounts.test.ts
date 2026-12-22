@@ -347,6 +347,8 @@ test(
         config: { web_search: "live" },
       })) as { thread?: { id?: string } }
       assert.ok(typeof started.thread?.id === "string" && started.thread.id.length > 0)
+      const listed = (await rpc.call("model/list", {})) as { data?: Array<{ id?: string; hidden?: boolean }> }
+      assert.ok(Array.isArray(listed.data) && listed.data.some((m) => !m.hidden && typeof m.id === "string"))
     } finally {
       await rpc.close()
     }

@@ -48,6 +48,46 @@ export const providers = {
 } as const
 
 export type Provider = keyof typeof providers
+export interface ModelOption {
+  id: string
+  label: string
+  isDefault?: boolean
+}
+// Shared curated presets per provider; live CLI discovery (Codex model/list, agy models) augments these.
+export const MODEL_PRESETS: Record<Provider, ModelOption[]> = {
+  claude: [
+    { id: "opus", label: "Opus (최신)" },
+    { id: "sonnet", label: "Sonnet (균형)" },
+    { id: "haiku", label: "Haiku (빠름)" },
+    { id: "fable", label: "Fable (심층 추론)" },
+    { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
+    { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
+    { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
+  ],
+  codex: [
+    { id: "gpt-6.1-sol", label: "GPT-6.1-Sol (기본)", isDefault: true },
+    { id: "gpt-6-astra", label: "GPT-6-Astra (최고 성능)" },
+    { id: "gpt-6-sol", label: "GPT-6-Sol" },
+    { id: "gpt-6-luna", label: "GPT-6-Luna" },
+    { id: "gpt-5.6-sol", label: "GPT-5.6-Sol" },
+    { id: "gpt-5.5", label: "GPT-5.5" },
+  ],
+  gemini: [
+    { id: "gemini-4-neon", label: "Gemini 4 Neon" },
+    { id: "gemini-carbon", label: "Gemini Carbon" },
+    { id: "gemini-helium", label: "Gemini Helium (빠름)" },
+    { id: "Orchestrator (Neon)", label: "Orchestrator (Neon)" },
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
+  ],
+  command: [
+    { id: "deepseek-v3", label: "DeepSeek V3" },
+    { id: "deepseek-r1", label: "DeepSeek R1" },
+    { id: "qwen3-coder", label: "Qwen3 Coder" },
+  ],
+}
+// Allow standard model IDs plus Antigravity preset names like "Orchestrator (Neon)", while blocking shell/control chars.
+export const MODEL_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:/ ()-]{0,119}$/
 export const browserNames = {
   default: "현재 사용 중인 기본 브라우저",
   chrome: "Google Chrome",
@@ -186,6 +226,7 @@ export interface CloudOperations {
   failover_save: (config: FailoverConfig) => FailoverConfig
   failover_select: (session: string, enabled: boolean) => void
   pool_status: (refresh?: boolean) => AccountStatus[]
+  list_models: (provider: Provider) => ModelOption[]
   detect_accounts: () => WebAccount[]
   auto_sync: (sessionId?: string) => AutoSyncResult
   quick_connect: (provider: Provider, sessionId?: string) => QuickConnectResult

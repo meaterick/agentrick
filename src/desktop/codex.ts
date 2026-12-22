@@ -8,7 +8,7 @@ import { directory } from "../core/files.ts"
 import type { Engine } from "../core/engine.ts"
 import { Stop } from "../core/agents.ts"
 import { uid, type Store } from "../core/store.ts"
-import { taskLink, type Subscription, type TokenUsage } from "../shared/cloud.ts"
+import { taskLink, type ModelOption, type Subscription, type TokenUsage } from "../shared/cloud.ts"
 import { check, clean, redact } from "../shared/safety.ts"
 import { createRedactingStream, SessionExpiredError, type ProviderAdapter } from "./cli.ts"
 import { classifyProviderError, DEFAULT_QUOTA_COOLDOWN_SEC, parseResetTime } from "./failover.ts"
@@ -178,7 +178,7 @@ export async function connectCodex(
   }
   try {
     await rpc.call("initialize", {
-      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.5.1" },
+      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.6.0" },
       capabilities: { experimentalApi: false },
     })
     send({ method: "initialized", params: {} })
@@ -819,7 +819,32 @@ export class Subscriptions {
           mode !== "chat",
         )
       },
+      listModels: (signal) => this.listModels(signal),
       close: () => this.close(),
+    }
+  }
+  async listModels(signal: AbortSignal): Promise<ModelOption[]> {
+    const probeHome = path.join(this.root, "codex", "_models_probe")
+    const rpc = await this.create(probeHome, signal, false)
+    try {
+      const raw = (await rpc.call("model/list", {})) as {
+        data?: Array<{ id?: unknown; model?: unknown; displayName?: unknown; hidden?: unknown; isDefault?: unknown }>
+      }
+      const list = Array.isArray(raw?.data) ? raw.data : []
+      const out: ModelOption[] = []
+      const seen = new Set<string>()
+      for (const item of list) {
+        if (!item || typeof item !== "object" || item.hidden === true) continue
+        const id = typeof item.id === "string" ? item.id.trim() : typeof item.model === "string" ? item.model.trim() : ""
+        if (!id || seen.has(id)) continue
+        seen.add(id)
+        const display = typeof item.displayName === "string" && item.displayName.trim() ? item.displayName.trim() : id
+        const isDefault = item.isDefault === true
+        out.push({ id, label: isDefault ? `${display} (기본)` : display, ...(isDefault ? { isDefault: true } : {}) })
+      }
+      return out
+    } finally {
+      await rpc.close().catch(() => {})
     }
   }
 }

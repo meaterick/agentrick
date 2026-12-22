@@ -18,7 +18,9 @@ import {
   cliInstallSpec,
   extractTrustedAuthUrl,
   installOfficialCli,
+  isAntigravityIdeBinary,
   isWindowsSystemCmd,
+  parseAgyModelsOutput,
   parseAgyStreamLine,
   parseAgyUsageJson,
   parseClaudeAuthStatus,
@@ -2009,6 +2011,163 @@ test("ClaudeCliAdapter uses --claudeai login with fallback, consistent CLAUDE_CO
   // Every call for first (hostCli) account used host default config (no isolated CLAUDE_CONFIG_DIR split-brain)
   assert.ok(seenCalls.every((c) => c.configDir === undefined))
 })
+
+test("Gemini/Antigravity CLI excludes Antigravity IDE binaries, falls back to agy login --status, and parses agy models", async (t) => {
+  const folder = mkdtempSync(path.join(tmpdir(), "agentrick gemini-fix "))
+  const app = new Runtime(folder)
+  const { host } = makeHost()
+  const profiles = new CloudProfiles(app, host)
+  t.after(async () => {
+    await app.close()
+    rmSync(folder, { force: true, recursive: true, maxRetries: 5 })
+  })
+
+  // 1. Never confuse the Antigravity Desktop IDE with the standalone `agy` CLI
+  assert.equal(isAntigravityIdeBinary("C:\\Users\\me\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe"), true)
+  assert.equal(isAntigravityIdeBinary("C:\\Users\\me\\AppData\\Local\\Programs\\Antigravity\\bin\\antigravity.cmd"), true)
+  assert.equal(isAntigravityIdeBinary("/usr/local/bin/antigravity"), true)
+  assert.equal(isAntigravityIdeBinary("C:\\Users\\me\\AppData\\Local\\agy\\bin\\agy.exe"), false)
+  assert.equal(isAntigravityIdeBinary("/usr/local/bin/agy"), false)
+
+  // 2. Parse both plain-text and JSON `agy models` outputs
+  const plainModels = parseAgyModelsOutput(
+    "Available Models:\n* gemini-4-neon   Gemini 4 Neon (default)\n  gemini-carbon   Gemini Carbon\n  Orchestrator (Neon)\n",
+  )
+  assert.equal(plainModels.length, 3)
+  assert.equal(plainModels[0].id, "gemini-4-neon")
+  assert.equal(plainModels[0].isDefault, true)
+  assert.equal(plainModels[2].id, "Orchestrator (Neon)")
+
+  const jsonModels = parseAgyModelsOutput(
+    JSON.stringify({ models: [{ id: "gemini-helium", displayName: "Gemini Helium", isDefault: true }] }),
+  )
+  assert.equal(jsonModels.length, 1)
+  assert.equal(jsonModels[0].id, "gemini-helium")
+  assert.equal(jsonModels[0].isDefault, true)
+
+  // 3. When `agy usage --json` is unavailable/fails, `inspect()` falls back to `agy login --status`
+  const acc = profiles.add("gemini", "Gemini 1", "edge")
+  let signedIn = false
+  const adapter = new GeminiCliAdapter(app.store, app.data, {
+    findAgyBinary: () => "/fake/agy",
+    exec: async (_bin, args) => {
+      if (args[0] === "usage") {
+        return { code: 1, stdout: "", stderr: "usage command unavailable for this plan" }
+      }
+      if (args[0] === "login" && args[1] === "--status") {
+        return signedIn
+          ? { code: 0, stdout: "Signed in as user@gmail.com\n", stderr: "" }
+          : { code: 1, stdout: "Not signed in\n", stderr: "" }
+      }
+      if (args[0] === "login") {
+        signedIn = true
+        return { code: 0, stdout: "Authenticated\n", stderr: "" }
+      }
+      if (args[0] === "models") {
+        return { code: 0, stdout: "gemini-4-neon   Gemini 4 Neon (default)\ngemini-carbon   Gemini Carbon\n", stderr: "" }
+      }
+      return { code: 0, stdout: "", stderr: "" }
+    },
+  })
+
+  const before = await adapter.inspect(acc, AbortSignal.timeout(5000))
+  assert.equal(before.status.signedIn, false)
+  assert.equal(before.status.cliFlavor, "agy")
+
+  const afterLogin = await adapter.login(acc, AbortSignal.timeout(5000))
+  assert.equal(afterLogin.status.signedIn, true)
+  assert.equal(afterLogin.status.label, "user@gmail.com")
+  assert.equal(afterLogin.status.cliFlavor, "agy")
+
+  const models = await adapter.listModels(AbortSignal.timeout(5000))
+  assert.ok(models.some((m) => m.id === "gemini-4-neon"))
+})
+
+test("per-session model selection overrides global models, inherits to new sessions, and isolates across failover", async (t) => {
+  const folder = mkdtempSync(path.join(tmpdir(), "agentrick session-model "))
+  const app = new Runtime(folder)
+  const { host } = makeHost()
+  const profiles = new CloudProfiles(app, host)
+  t.after(async () => {
+    await app.close()
+    rmSync(folder, { force: true, recursive: true, maxRetries: 5 })
+  })
+
+  const claude = profiles.add("claude", "Claude 1", "edge")
+  const gemini = profiles.add("gemini", "Gemini 1", "edge")
+  const sessionId = app.overview().selected
+
+  const seenModels: { provider: string; model?: string }[] = []
+  let claudeQuota = false
+  const subs = new Subscriptions(app.store, app.data, async () => ({}) as Rpc, async () => {})
+  const router = new ProviderRouter(app, subs, {
+    defaultBrowser: () => "edge",
+    claude: {
+      inspect: async () => ({ identity: "id_c", status: { signedIn: true, confirmed: true, reason: "" } }),
+      login: async () => ({ identity: "id_c", status: { signedIn: true, confirmed: true, reason: "" } }),
+      logout: async () => ({ signedIn: false, confirmed: false, reason: "" }),
+      turn: async ({ model, onDelta }) => {
+        seenModels.push({ provider: "claude", model })
+        if (claudeQuota) throw new Stop("quota", "quota exhausted", Math.floor(Date.now() / 1000) + 1800)
+        onDelta("claude reply")
+        return { text: "claude reply" }
+      },
+    },
+    gemini: {
+      inspect: async () => ({ identity: "id_g", status: { signedIn: true, confirmed: true, reason: "" } }),
+      login: async () => ({ identity: "id_g", status: { signedIn: true, confirmed: true, reason: "" } }),
+      logout: async () => ({ signedIn: false, confirmed: false, reason: "" }),
+      listModels: async () => [{ id: "gemini-4-neon", label: "Gemini 4 Neon (기본)", isDefault: true }],
+      turn: async ({ model, onDelta }) => {
+        seenModels.push({ provider: "gemini", model })
+        onDelta("gemini reply")
+        return { text: "gemini reply" }
+      },
+    },
+  })
+  app.engine.direct = router.direct
+
+  // Global defaults vs per-session overrides
+  router.saveFailover({
+    ...router.getFailover(),
+    order: [claude.id, gemini.id],
+    models: { claude: "sonnet", gemini: "gemini-carbon" },
+  })
+  profiles.selectAutoSwitch(sessionId, true)
+
+  // Override Claude model ONLY in this session (and Gemini to Orchestrator (Neon) with spaces/parens)
+  app.set_session_model(sessionId, "claude", "opus")
+  app.set_session_model(sessionId, "gemini", "Orchestrator (Neon)")
+  assert.throws(() => app.set_session_model(sessionId, "claude", "opus; rm -rf /"), /모델 이름/)
+
+  // Run 1: Claude uses per-session override "opus" (not global "sonnet"), and stream event records model!
+  const r1 = app.send(sessionId, "first message")
+  const d1 = await waitRun(app, sessionId, r1)
+  assert.equal(d1.state, "complete")
+  assert.deepEqual(seenModels.at(-1), { provider: "claude", model: "opus" })
+  const streamEv = app.session(sessionId).events.find((e) => e.kind === "stream")
+  assert.equal(streamEv?.body.model, "opus")
+
+  // Run 2: Claude hits quota -> fails over to Gemini with Gemini's OWN model ("Orchestrator (Neon)"), never "opus"!
+  claudeQuota = true
+  const r2 = app.send(sessionId, "second message")
+  const d2 = await waitRun(app, sessionId, r2)
+  assert.equal(d2.state, "complete")
+  assert.deepEqual(seenModels.at(-1), { provider: "gemini", model: "Orchestrator (Neon)" })
+
+  // New session inherits previous session's models, and clearing session model falls back to global default
+  const s2 = app.new_session()
+  assert.equal(s2.models?.claude, "opus")
+  assert.equal(s2.models?.gemini, "Orchestrator (Neon)")
+  const cleared = app.set_session_model(s2.id, "claude", "")
+  assert.equal(cleared.models?.claude, undefined)
+
+  // listModels merges discovered + presets cleanly
+  const listed = await router.listModels("gemini")
+  assert.equal(listed[0].id, "gemini-4-neon")
+  assert.ok(listed.some((m) => m.id === "Orchestrator (Neon)"))
+})
+
 
 
 

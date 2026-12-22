@@ -11,6 +11,7 @@ import type {
   AgentMode,
   CliInstallResult,
   InstallableProvider,
+  ModelOption,
   ReasoningEffort,
   Subscription,
   TokenUsage,
@@ -68,6 +69,7 @@ export interface ProviderAdapter {
   logout(account: WebAccount, signal: AbortSignal): Promise<Subscription>
   turn(options: ProviderTurnOptions): Promise<ProviderTurnResult>
   detectHost?(signal: AbortSignal): Promise<ProviderInspection | null>
+  listModels?(signal: AbortSignal): Promise<ModelOption[]>
   close?(): void
 }
 
@@ -125,6 +127,15 @@ export function isWindowsSystemCmd(candidate: string) {
   return /[\\/](?:system32|syswow64)[\\/]cmd(?:\.(?:exe|com|bat|cmd))?$/i.test(candidate)
 }
 
+// Guard against matching the Antigravity Desktop IDE (Antigravity.exe / antigravity.cmd)
+// instead of the standalone Antigravity CLI binary (`agy`).
+export function isAntigravityIdeBinary(candidate: string) {
+  const base = path.basename(candidate).toLowerCase()
+  if (/^antigravity(?:\.(?:exe|cmd|bat|com|sh))?$/.test(base)) return true
+  if (/[\\/]programs[\\/]antigravity(?:[\\/]|$)/i.test(candidate)) return true
+  return false
+}
+
 export function findCliBinary(name: "claude" | "agy" | "gemini" | "command"): string | undefined {
   const win = process.platform === "win32"
   const exts = win ? [".exe", ".cmd", ".bat", ""] : [""]
@@ -135,21 +146,19 @@ export function findCliBinary(name: "claude" | "agy" | "gemini" | "command"): st
       ? win
         ? ["cmdc", "commandcode", "command-code"]
         : ["cmd", "cmdc", "commandcode", "command-code"]
-      : name === "agy"
-        ? ["agy", "antigravity"]
-        : [name]
+      : [name]
 
   const extraDirs = win
     ? [
         path.join(home, ".local", "bin"),
         path.join(home, ".claude", "bin"),
         path.join(home, ".claude", "local"),
+        path.join(home, ".antigravity", "bin"),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "agy", "bin"),
+        process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "antigravity", "bin"),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", name),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "claude-code"),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "AnthropicClaude"),
-        process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "antigravity"),
-        process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "antigravity", "bin"),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links"),
         process.env.APPDATA && path.join(process.env.APPDATA, "npm"),
         process.env.VOLTA_HOME && path.join(process.env.VOLTA_HOME, "bin"),
@@ -160,7 +169,9 @@ export function findCliBinary(name: "claude" | "agy" | "gemini" | "command"): st
       ].filter((v): v is string => !!v)
     : [
         path.join(home, ".local", "bin"),
+        path.join(home, ".antigravity", "bin"),
         path.join(home, ".npm-global", "bin"),
+        "/snap/bin",
         "/usr/local/bin",
         "/opt/homebrew/bin",
         "/usr/bin",
@@ -173,6 +184,7 @@ export function findCliBinary(name: "claude" | "agy" | "gemini" | "command"): st
       for (const binName of names) {
         const candidate = path.join(dir, binName + ext)
         if (name === "command" && isWindowsSystemCmd(candidate)) continue
+        if (name === "agy" && isAntigravityIdeBinary(candidate)) continue
         if (isFile(candidate)) return candidate
       }
     }
@@ -954,6 +966,63 @@ export function parseAgyUsageJson(stdout: string, accountId: string) {
   }
 }
 
+export function parseAgyModelsOutput(stdout: string): ModelOption[] {
+  const cleaned = stdout.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "").trim()
+  if (!cleaned) return []
+  const out: ModelOption[] = []
+  const seen = new Set<string>()
+  const push = (id: string, label?: string, isDefault?: boolean) => {
+    const cleanId = id.trim()
+    if (!cleanId || cleanId.length > 120 || seen.has(cleanId)) return
+    seen.add(cleanId)
+    const display = (label?.trim() || cleanId) + (isDefault && !label?.includes("기본") ? " (기본)" : "")
+    out.push({ id: cleanId, label: display, ...(isDefault ? { isDefault: true } : {}) })
+  }
+  if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(cleaned) as unknown
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object"
+          ? ((parsed as Record<string, unknown>).models ?? (parsed as Record<string, unknown>).data ?? [])
+          : []
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (typeof item === "string") push(item)
+          else if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>
+            const id = String(rec.id ?? rec.model ?? rec.name ?? "").trim()
+            const label = String(rec.displayName ?? rec.label ?? rec.title ?? id).trim()
+            if (id) push(id, label, rec.isDefault === true || rec.default === true)
+          }
+        }
+        if (out.length) return out
+      }
+    } catch {
+      // Fall through to plain text parser.
+    }
+  }
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || /^[-=─│┌┐└┘├┤┬┴┼\s]+$/.test(line)) continue
+    if (/^(?:model|id|name|available\s+models|tier|plan)\b/i.test(line)) continue
+    const isDefault = /\bdefault\b|\(default\)|^\*/i.test(line)
+    const stripped = line.replace(/^[*•▸▶-]\s*/, "").trim()
+    // Match `Orchestrator (Neon)` or standard slug `gemini-4-neon` at start of line
+    const orchestrator = stripped.match(/^(Orchestrator\s*\([^)]+\))/i)
+    if (orchestrator) {
+      push(orchestrator[1], orchestrator[1], isDefault)
+      continue
+    }
+    const slug = stripped.match(/^([a-zA-Z0-9][a-zA-Z0-9._:/-]{2,80})\b/)
+    if (slug && /[a-zA-Z]/.test(slug[1]) && /[-._0-9]/.test(slug[1])) {
+      const rest = stripped.slice(slug[0].length).replace(/^[\s|:-]+/, "").split(/\s{2,}|\t/)[0]?.trim()
+      push(slug[1], rest && rest.length <= 40 && !/^(free|pro|ultra|paid|default)$/i.test(rest) ? rest : slug[1], isDefault)
+    }
+  }
+  return out
+}
+
 export function parseAgyStreamLine(line: string): ParsedGeminiEvent {
   const trimmed = line.trim()
   if (!trimmed.startsWith("{")) return { kind: "ignore" }
@@ -1519,14 +1588,14 @@ export class GeminiCliAdapter implements ProviderAdapter {
           cliInstalled: false,
           confirmed: false,
           reason:
-            "Antigravity CLI(agy) 또는 Gemini CLI(gemini)가 설치되어 있지 않습니다. 공식 CLI를 설치하거나 Antigravity 공식 웹을 사용하세요.",
+            "Antigravity CLI(agy)가 설치되어 있지 않습니다. '1클릭 설치'로 공식 CLI(agy)를 설치한 뒤 로그인하세요.",
         },
       }
     }
     const { homeDir, cwd } = this.workDir(account)
 
     if (found.flavor === "agy") {
-      // Zero-token official quota & auth check via `agy usage --json`.
+      // 1. Zero-token official quota & auth check via `agy usage --json`.
       const usageRes = await this.exec(found.binary, ["usage", "--json"], {
         cwd,
         env: geminiEnv(undefined, true),
@@ -1543,19 +1612,48 @@ export class GeminiCliAdapter implements ProviderAdapter {
           return parsed
         }
       }
-      const errMsg = redact(usageRes.stderr || usageRes.stdout).trim()
-      if (/sign[- ]?in|login|auth|unauthenticated/i.test(errMsg) || usageRes.code !== 0) {
+      // 2. Fall back to `agy login --status` (exits 0 when signed in, even on plans/builds where `agy usage` isn't available).
+      const statusRes = await this.exec(found.binary, ["login", "--status"], {
+        cwd,
+        env: geminiEnv(undefined, true),
+        signal,
+        timeout: 10000,
+      })
+      if (statusRes.code === 0) {
+        const out = redact(statusRes.stdout || statusRes.stderr).trim()
+        const emailMatch = out.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/)
+        const label = emailMatch ? emailMatch[0] : "Antigravity CLI (agy)"
+        const identity = createHash("sha256")
+          .update(["agy", "host", emailMatch?.[0] || "signed-in"].join("\0"))
+          .digest("hex")
+        const confirmed = this.store
+          .list("approvals")
+          .some((v) => v.id === account.id && v.identity === identity)
         return {
-          identity: "",
+          identity,
           status: {
-            signedIn: false,
+            signedIn: true,
+            label,
+            plan: "Antigravity",
+            authMethod: "agy-oauth",
             cliInstalled: true,
             cliSource: "system",
             cliFlavor: "agy",
-            confirmed: false,
-            reason: "Antigravity CLI(agy) 로그인이 필요합니다. Antigravity CLI 로그인 버튼을 눌러 인증하세요.",
+            confirmed,
+            reason: "",
           },
         }
+      }
+      return {
+        identity: "",
+        status: {
+          signedIn: false,
+          cliInstalled: true,
+          cliSource: "system",
+          cliFlavor: "agy",
+          confirmed: false,
+          reason: "Antigravity CLI(agy) 로그인이 필요합니다. 로그인 버튼을 눌러 Google 계정으로 인증하세요.",
+        },
       }
     }
 
@@ -1618,9 +1716,22 @@ export class GeminiCliAdapter implements ProviderAdapter {
     return inspected.status.signedIn && !inspected.status.reason ? inspected : null
   }
 
+  async listModels(signal: AbortSignal): Promise<ModelOption[]> {
+    const found = this.resolveBinary()
+    if (!found || found.flavor !== "agy") return []
+    const res = await this.exec(found.binary, ["models"], {
+      cwd: this.root,
+      env: geminiEnv(undefined, true),
+      signal,
+      timeout: 10000,
+    })
+    if (res.code !== 0) return []
+    return parseAgyModelsOutput(res.stdout)
+  }
+
   async login(account: WebAccount, signal: AbortSignal): Promise<ProviderInspection> {
     const found = this.resolveBinary()
-    check(found, "Antigravity CLI(agy) 또는 Gemini CLI(gemini)가 설치되어 있지 않습니다.")
+    check(found, "Antigravity CLI(agy)가 설치되어 있지 않습니다. 먼저 1클릭 설치를 진행하세요.")
     if (found.flavor === "agy") {
       const { cwd } = this.workDir(account)
       this.store.put("approvals", { id: account.id, identity: "" })

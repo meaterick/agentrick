@@ -1,4 +1,4 @@
-import type { CloudOperations, FailoverConfig, TokenUsage, WebAccount } from "./cloud.ts"
+import type { CloudOperations, FailoverConfig, Provider, TokenUsage, WebAccount } from "./cloud.ts"
 
 export type Values = Record<string, string | number | boolean>
 export type PortType = "text" | "int" | "bool"
@@ -67,6 +67,7 @@ export interface Session {
   activeAccount?: string
   cloudAccount?: string
   cloudLinks?: Record<string, string>
+  models?: Partial<Record<Provider, string>>
   id: string
   name: string
   resource: string
@@ -147,6 +148,7 @@ export interface Operations {
   delete_session: (id: string) => boolean
   session: (id: string, after?: number) => Conversation
   configure_session: (id: string, resource: string, files: string[], profiles: Preferences) => Session
+  set_session_model: (id: string, provider: Provider, model: string) => Session
   list_folder_files: (resourceId: string) => string[]
   read_folder_file: (resourceId: string, relPath: string) => { path: string; content: string; truncated: boolean }
   set_folder_write: (resourceId: string, write: boolean) => Resource

@@ -30,12 +30,10 @@ import {
   type AccountAction,
   type AccountPage,
   type AccountStatus,
-  type AgentMode,
   type Browser,
   type FailoverConfig,
   type InstallableProvider,
   type Provider,
-  type ReasoningEffort,
   type RemoteProvider,
   type Subscription,
   type WebAccount,
@@ -257,23 +255,31 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
       if (targetId === selected) setUsage(undefined)
       if (action === "login") setAuthorizing(true)
       try {
-        const result = await call("cli_account", targetId, action)
-        if (selectedRef.current === targetId) setUsage(result)
+        let result = await call("cli_account", targetId, action)
+        // Occam's Razor: after explicit user-initiated CLI login succeeds with zero billing warnings,
+        // immediately run official billing verification (`confirm`) so the account is ready in 1 click.
         if (action === "login" && result.signedIn && !result.reason && !result.confirmed) {
-          setStatus("로그인을 확인했습니다! 위 '활성화하고 앱에서 바로 시작' 버튼을 누르면 즉시 대화를 시작합니다.")
-        } else if (action === "login" && result.signedIn && result.confirmed && !result.reason) {
-          setStatus("로그인과 활성화가 완료되었습니다. '이 계정으로 앱에서 사용'을 눌러 대화를 시작하세요.")
-        } else if (
-          action === "confirm" &&
-          result.confirmed &&
-          config.autoActivateFailover !== false &&
-          !session.autoSwitch &&
-          !(session.cloudAccount && session.direct)
-        ) {
-          await call("failover_select", session.id, true).catch(() => {})
-          setStatus("활성화를 완료하고 현재 세션에 통합 자동 전환을 자동 적용했습니다.")
-        } else if (action === "confirm" && result.confirmed) {
-          setStatus("활성화를 완료했습니다. '이 계정으로 앱에서 사용'을 눌러 바로 대화를 시작하세요.")
+          try {
+            result = await call("cli_account", targetId, "confirm")
+          } catch {
+            // If fresh billing verification raises a warning, leave pending and show exact reason.
+          }
+        }
+        if (selectedRef.current === targetId) setUsage(result)
+        const justActivated = (action === "login" || action === "confirm") && result.confirmed && !result.reason
+        if (justActivated) {
+          if (
+            config.autoActivateFailover !== false &&
+            !session.autoSwitch &&
+            !(session.cloudAccount && session.direct)
+          ) {
+            await call("failover_select", session.id, true).catch(() => {})
+            setStatus("연결 완료! 바로 창을 닫고 앱 안에서 대화할 수 있습니다.")
+          } else {
+            setStatus("연결 완료! '이 계정으로 앱에서 사용'을 누르면 바로 대화합니다.")
+          }
+        } else if (action === "login" && result.signedIn && !result.reason && !result.confirmed) {
+          setStatus("로그인을 확인했습니다. 상단 활성화 버튼을 눌러 시작하세요.")
         }
         await refresh()
         await loadPool(false)
@@ -375,20 +381,40 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
       setConnectingProvider(target)
       try {
         const res = await call("quick_connect", target, session.id)
+        let finalStatus = res.status
+        let activated = !!res.activatedSession
+        if (finalStatus.signedIn && !finalStatus.reason && !finalStatus.confirmed) {
+          try {
+            finalStatus = await call("cli_account", res.account.id, "confirm")
+          } catch {
+            // Keep pending if fresh billing verification raises a warning.
+          }
+        }
+        if (
+          finalStatus.signedIn &&
+          finalStatus.confirmed &&
+          !finalStatus.reason &&
+          config.autoActivateFailover !== false &&
+          !session.autoSwitch &&
+          !(session.cloudAccount && session.direct)
+        ) {
+          await call("failover_select", session.id, true).catch(() => {})
+          activated = true
+        }
         await refresh()
         await loadPool(false)
-        if (res.status.signedIn && !res.status.reason && !res.status.confirmed) {
+        if (finalStatus.signedIn && finalStatus.confirmed && !finalStatus.reason) {
           setStatus(
-            `${providers[target].name}(${res.account.name}) 로그인을 완료했습니다. 아래 활성화 버튼을 눌러 자동 전환을 켜세요.`,
+            activated
+              ? `${providers[target].name}(${res.account.name}) 연결 완료! 창을 닫으면 바로 대화할 수 있습니다.`
+              : `${providers[target].name}(${res.account.name}) 연결 및 자동 전환 연동을 완료했습니다.`,
           )
-        } else if (res.activatedSession) {
+        } else if (finalStatus.signedIn && !finalStatus.reason) {
           setStatus(
-            `${providers[target].name}(${res.account.name}) 연결을 완료하고 현재 세션에 자동 전환을 적용했습니다.`,
+            `${providers[target].name}(${res.account.name}) 로그인을 완료했습니다. 상단 활성화 버튼을 눌러 시작하세요.`,
           )
-        } else if (res.status.signedIn) {
-          setStatus(`${providers[target].name}(${res.account.name}) 계정을 연동했습니다.`)
         } else {
-          setStatus(res.status.reason || "브라우저에서 로그인을 완료한 뒤 다시 확인하세요.")
+          setStatus(finalStatus.reason || "브라우저에서 로그인을 완료한 뒤 다시 확인하세요.")
         }
       } finally {
         setConnectingProvider(null)
@@ -487,14 +513,9 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
   )
 
   return (
-    <Modal title="계정 및 클라우드" wide busy={waiting} onClose={close}>
+    <Modal title="AI 계정 · 자동 전환" wide busy={waiting} onClose={close}>
       <div className="account-grid">
         <nav className="account-nav">
-          <button className="local-choice" disabled={disabled} onClick={() => select(null)}>
-            <Monitor />
-            <span>로컬 PC</span>
-            {!session.cloudAccount && !session.autoSwitch && <Check />}
-          </button>
           <button
             className={"auto-choice" + (isAuto ? " chosen" : "")}
             disabled={waiting}
@@ -502,12 +523,12 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
           >
             <ArrowRightLeft />
             <span>
-              자동 전환 연동
-              <small>다중 AI 계정</small>
+              AI 연결 허브
+              <small>자동 전환 · 다중 AI</small>
             </span>
             {session.autoSwitch && <Check />}
           </button>
-          <h4>저장된 계정</h4>
+          <h4>연결된 계정</h4>
           {accounts.map((item) => (
             <button
               key={item.id}
@@ -536,6 +557,15 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
             <Plus />
             <span>계정 추가</span>
           </button>
+          <span className="spacer" />
+          <button className="local-choice" disabled={disabled} onClick={() => select(null)}>
+            <Monitor />
+            <span>
+              로컬 PC
+              <small>오프라인 테스트</small>
+            </span>
+            {!session.cloudAccount && !session.autoSwitch && <Check />}
+          </button>
         </nav>
         <div className="account-detail">
           {(error || status) && (
@@ -553,7 +583,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
               <div className="account-title">
                 <span className="service-mark auto">⇄</span>
                 <div>
-                  <h3>통합 자동 전환 연동</h3>
+                  <h3>AI 연결 · 자동 전환</h3>
                   <p>
                     연동 {linkedItems.length}개 · 즉시 사용 가능 {readyCount}개
                   </p>
@@ -577,9 +607,8 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                 </div>
               )}
               <p>
-                Claude, Codex(GPT), Antigravity(Gemini), Command Code를 원클릭으로 설치·로그인하고 연동합니다.
-                한 계정의 사용량이 다 되면 문맥을 다음 계정으로 자동 인계하며, 모두 소진되면 가장 빠른 갱신
-                시각에 자동 재개합니다.
+                원하는 AI를 1클릭으로 설치·로그인하면 바로 앱 안에서 대화합니다. 한 계정의 사용량이 다 되면
+                다음 계정으로 자동 전환됩니다.
               </p>
               <div className="quick-connect-grid">
                 {(["claude", "codex", "gemini", "command"] as Provider[]).map((prov) => {
@@ -693,7 +722,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
               <div className="account-actions">
                 <button className="secondary" disabled={disabled || poolBusy} onClick={detectClis}>
                   <Sparkles />
-                  PC CLI 자동 감지·동기화
+                  PC CLI 자동 감지
                 </button>
                 {pendingItems.length > 0 && (
                   <button className="primary" disabled={disabled || poolBusy} onClick={confirmAll}>
@@ -707,22 +736,13 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   onClick={() => void loadPool(true)}
                 >
                   <RefreshCw className={poolBusy ? "spin" : ""} />
-                  전체 사용량 확인
-                </button>
-                <button className="secondary" disabled={waiting} onClick={() => choose("")}>
-                  <Plus />
-                  직접 계정 추가
+                  사용량 새로고침
                 </button>
               </div>
-              <div className="failover-list">
-                <h4>전환 우선순위 (드래그 또는 ↑/↓로 순서 변경)</h4>
-                {!linkedItems.length ? (
-                  <p className="empty-pool">
-                    아직 연동된 계정이 없습니다. 위 4대 AI 카드에서 원클릭 설치·로그인을 누르면 자동으로
-                    여기에 연동됩니다.
-                  </p>
-                ) : (
-                  linkedItems.map((item, idx) => {
+              {linkedItems.length > 0 && (
+                <div className="failover-list">
+                  <h4>자동 전환 우선순위 (드래그 또는 ↑/↓)</h4>
+                  {linkedItems.map((item, idx) => {
                     const inCooldown = !!item.cooldownUntil && item.cooldownUntil > Date.now() / 1000
                     const badgeText = inCooldown
                       ? `한도 소진 · ${formatTime(item.cooldownUntil!)} 갱신`
@@ -852,9 +872,9 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                         </div>
                       </div>
                     )
-                  })
-                )}
-              </div>
+                  })}
+                </div>
+              )}
               {unlinkedItems.length > 0 && (
                 <div className="failover-list">
                   <h4>미연동 계정</h4>
@@ -879,216 +899,86 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   ))}
                 </div>
               )}
-              <div className="failover-options">
-                <h4>네이티브 에이전트 실행 및 기능 연동 (일반 CLI와 동일한 사용량)</h4>
-                <div className="split">
-                  <label>
-                    실행 모드
-                    <select
-                      value={config.agentMode ?? "auto"}
-                      disabled={waiting}
-                      onChange={(e) =>
-                        void saveConfig({ ...config, agentMode: e.target.value as AgentMode })
-                      }
-                    >
-                      <option value="auto">자동 에이전트 (파일 편집·안전 명령·MCP)</option>
-                      <option value="accept-edits">편집 허용 (워크스페이스 수정 자동 허용)</option>
-                      <option value="plan">계획·읽기 전용 (수정 없이 분석)</option>
-                      <option value="full-auto">전체 허용 (신뢰 저장소 전용)</option>
-                      <option value="chat">텍스트 대화만 (도구 끄기)</option>
-                    </select>
-                  </label>
-                  <label>
-                    추론 강도 (Effort)
-                    <select
-                      value={config.effort ?? ""}
-                      disabled={waiting}
-                      onChange={(e) =>
-                        void saveConfig({ ...config, effort: e.target.value as ReasoningEffort })
-                      }
-                    >
-                      <option value="">CLI 기본값 (추가 토큰 없음)</option>
-                      <option value="low">Low</option>
-                      <option value="medium">Medium</option>
-                      <option value="high">High</option>
-                      <option value="max">Max</option>
-                    </select>
-                  </label>
-                </div>
-                <label className="inline">
-                  <input
-                    type="checkbox"
-                    checked={config.inheritHostConfig !== false}
-                    disabled={waiting}
-                    onChange={(e) =>
-                      void saveConfig({ ...config, inheritHostConfig: e.target.checked })
-                    }
-                  />
-                  PC 호스트 CLI 설정(MCP·Skills·Hooks·CLAUDE.md·AGENTS.md·GEMINI.md) 그대로 연동
-                </label>
-                <label className="inline">
-                  <input
-                    type="checkbox"
-                    checked={config.webSearch !== false}
-                    disabled={waiting}
-                    onChange={(e) => void saveConfig({ ...config, webSearch: e.target.checked })}
-                  />
-                  Codex 실시간 웹 검색 및 네트워크 도구 허용
-                </label>
-                <label className="inline">
-                  <input
-                    type="checkbox"
-                    checked={config.autoResume}
-                    disabled={waiting}
-                    onChange={(e) => void saveConfig({ ...config, autoResume: e.target.checked })}
-                  />
-                  모든 계정 한도 소진 시 가장 빠른 갱신 시각까지 대기 후 자동 재개
-                </label>
-                <label className="inline">
-                  <input
-                    type="checkbox"
-                    checked={config.includeFiles}
-                    disabled={waiting}
-                    onChange={(e) => void saveConfig({ ...config, includeFiles: e.target.checked })}
-                  />
-                  텍스트 전용 모드 등에서 승인된 작업 파일 내용을 프롬프트에 직접 포함 (기본 해제 = 0 오버헤드)
-                </label>
-              </div>
               {caps && (
-                <div className="capabilities-panel">
-                  <h4>공식 CLI 설치 상태 · 원클릭 설치</h4>
-                  <div className="cap-tags">
-                    <span className="cap-tag ready">Codex CLI · 내장됨</span>
-                    {caps.clis.claude.installed ? (
-                      <span className="cap-tag ready">Claude CLI · 설치됨</span>
-                    ) : (
-                      <button
-                        className="secondary cli-install-btn"
-                        disabled={waiting}
-                        onClick={() => installCli("claude")}
-                      >
-                        <Download />
-                        {installingCli === "claude" ? "Claude CLI 설치 중…" : "Claude CLI 공식 설치"}
-                      </button>
-                    )}
-                    {caps.clis.gemini.flavor === "agy" ? (
-                      <span className="cap-tag ready">Antigravity(agy) · 설치됨</span>
-                    ) : (
-                      <button
-                        className="secondary cli-install-btn"
-                        disabled={waiting}
-                        onClick={() => installCli("gemini")}
-                      >
-                        <Download />
-                        {installingCli === "gemini"
-                          ? "Antigravity CLI 설치 중…"
-                          : "Antigravity CLI(agy) 공식 설치"}
-                      </button>
-                    )}
-                    {caps.clis.command.installed ? (
-                      <span className="cap-tag ready">Command Code CLI · 설치됨</span>
-                    ) : (
-                      <button
-                        className="secondary cli-install-btn"
-                        disabled={waiting}
-                        onClick={() => installCli("command")}
-                      >
-                        <Download />
-                        {installingCli === "command"
-                          ? "Command Code CLI 설치 중…"
-                          : "Command Code CLI 공식 설치"}
-                      </button>
-                    )}
-                  </div>
-                  {installingCli && (
-                    <p role="status" className="cap-muted">
-                      공식 CLI를 설치하는 중입니다… (네트워크 속도에 따라 1~2분 걸릴 수 있습니다)
-                    </p>
-                  )}
-                  <h4>감지된 워크스페이스 기능 · MCP · 원격 제어 (Connect)</h4>
-                  <div className="cap-tags">
-                    {caps.instructions.length > 0 ? (
-                      caps.instructions.map((file) => (
-                        <span key={file} className="cap-tag">
-                          {file}
-                        </span>
-                      ))
-                    ) : (
-                      <span className="cap-muted">프로젝트 지침 파일(CLAUDE.md / AGENTS.md / GEMINI.md) 없음</span>
-                    )}
-                  </div>
-                  <div className="cap-tags">
-                    {caps.mcpServers.length > 0 ? (
-                      caps.mcpServers.map((s) => (
+                <details className="external-ref-details">
+                  <summary>고급 도구 · 워크스페이스 MCP · Remote Control · 네이티브 터미널</summary>
+                  <div className="capabilities-panel compact">
+                    <div className="cap-tags">
+                      {caps.instructions.length > 0 ? (
+                        caps.instructions.map((file) => (
+                          <span key={file} className="cap-tag">
+                            {file}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="cap-muted">지침 파일(CLAUDE.md / AGENTS.md / GEMINI.md) 없음</span>
+                      )}
+                      {caps.mcpServers.map((s) => (
                         <span key={`${s.source}:${s.name}`} className="cap-tag mcp">
                           MCP · {s.name} ({s.source})
                         </span>
-                      ))
-                    ) : (
-                      <span className="cap-muted">설정된 MCP 서버 없음</span>
+                      ))}
+                    </div>
+                    <div className="account-actions">
+                      <button
+                        className="secondary"
+                        disabled={waiting || !caps.clis.claude.installed}
+                        onClick={() => toggleRemote("claude")}
+                      >
+                        <Radio />
+                        {caps.remoteControl.claude.running ? "Claude Connect 중지" : "Claude Connect"}
+                      </button>
+                      <button
+                        className="secondary"
+                        disabled={waiting || caps.clis.gemini.flavor !== "agy"}
+                        onClick={() => toggleRemote("gemini")}
+                      >
+                        <Radio />
+                        {caps.remoteControl.gemini.running
+                          ? "Antigravity Connect 중지"
+                          : "Antigravity Connect"}
+                      </button>
+                      <button
+                        className="secondary"
+                        disabled={waiting || !linkedItems.length}
+                        onClick={() => openTerminal()}
+                      >
+                        <Terminal />
+                        CLI 터미널 열기
+                      </button>
+                    </div>
+                    {(caps.remoteControl.claude.url || caps.remoteControl.gemini.url) && (
+                      <div className="cap-links">
+                        {caps.remoteControl.claude.url && (
+                          <div className="cap-link-row">
+                            <code>Claude Connect: {caps.remoteControl.claude.url}</code>
+                            <IconButton
+                              icon={Copy}
+                              title="연결 주소 복사"
+                              click={() => {
+                                void navigator.clipboard?.writeText(caps.remoteControl.claude.url!)
+                                setStatus("Claude Connect 주소를 클립보드에 복사했습니다.")
+                              }}
+                            />
+                          </div>
+                        )}
+                        {caps.remoteControl.gemini.url && (
+                          <div className="cap-link-row">
+                            <code>Antigravity Connect: {caps.remoteControl.gemini.url}</code>
+                            <IconButton
+                              icon={Copy}
+                              title="연결 주소 복사"
+                              click={() => {
+                                void navigator.clipboard?.writeText(caps.remoteControl.gemini.url!)
+                                setStatus("Antigravity Connect 주소를 클립보드에 복사했습니다.")
+                              }}
+                            />
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
-                  <div className="account-actions">
-                    <button
-                      className="secondary"
-                      disabled={waiting || !caps.clis.claude.installed}
-                      onClick={() => toggleRemote("claude")}
-                    >
-                      <Radio />
-                      {caps.remoteControl.claude.running
-                        ? "Claude Connect 중지"
-                        : "Claude Remote Control (Connect)"}
-                    </button>
-                    <button
-                      className="secondary"
-                      disabled={waiting || caps.clis.gemini.flavor !== "agy"}
-                      onClick={() => toggleRemote("gemini")}
-                    >
-                      <Radio />
-                      {caps.remoteControl.gemini.running
-                        ? "Antigravity Connect 중지"
-                        : "Antigravity Remote Control"}
-                    </button>
-                    <button
-                      className="secondary"
-                      disabled={waiting || !linkedItems.length}
-                      onClick={() => openTerminal()}
-                    >
-                      <Terminal />
-                      네이티브 CLI 터미널 열기
-                    </button>
-                  </div>
-                  {(caps.remoteControl.claude.url || caps.remoteControl.gemini.url) && (
-                    <div className="cap-links">
-                      {caps.remoteControl.claude.url && (
-                        <div className="cap-link-row">
-                          <code>Claude Connect: {caps.remoteControl.claude.url}</code>
-                          <IconButton
-                            icon={Copy}
-                            title="연결 주소 복사"
-                            click={() => {
-                              void navigator.clipboard?.writeText(caps.remoteControl.claude.url!)
-                              setStatus("Claude Connect 주소를 클립보드에 복사했습니다.")
-                            }}
-                          />
-                        </div>
-                      )}
-                      {caps.remoteControl.gemini.url && (
-                        <div className="cap-link-row">
-                          <code>Antigravity Connect: {caps.remoteControl.gemini.url}</code>
-                          <IconButton
-                            icon={Copy}
-                            title="연결 주소 복사"
-                            click={() => {
-                              void navigator.clipboard?.writeText(caps.remoteControl.gemini.url!)
-                              setStatus("Antigravity Connect 주소를 클립보드에 복사했습니다.")
-                            }}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
+                </details>
               )}
             </>
           ) : !current ? (
@@ -1110,53 +1000,57 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   </button>
                 ))}
               </div>
-              <div className="split">
-                <label>
-                  계정 별칭
-                  <input
-                    placeholder={suggestion}
-                    value={alias}
-                    maxLength={30}
-                    onChange={(e) => setAlias(e.target.value)}
-                  />
-                </label>
-                <label>
-                  브라우저
-                  <select
-                    value={browser ?? ""}
-                    disabled={!choices?.length}
-                    onChange={(e) => {
-                      const next = e.target.value as Browser
-                      setBrowser(next)
-                      if (next === "default") setIsolatedBrowser(false)
-                    }}
-                  >
-                    {choices?.map((item) => (
-                      <option key={item} value={item}>
-                        {browserNames[item]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-              {browser && browser !== "default" && (
-                <label className="inline">
-                  <input
-                    type="checkbox"
-                    checked={isolatedBrowser}
-                    disabled={waiting}
-                    onChange={(e) => setIsolatedBrowser(e.target.checked)}
-                  />
-                  이 계정만 분리된 새 브라우저 창으로 열기 (같은 서비스의 여러 계정 분리용)
-                </label>
-              )}
+              <label>
+                계정 별칭
+                <input
+                  placeholder={suggestion}
+                  value={alias}
+                  maxLength={30}
+                  onChange={(e) => setAlias(e.target.value)}
+                />
+              </label>
+              <details className="external-ref-details">
+                <summary>
+                  고급 · 로그인 브라우저 설정 (기본: {browser ? browserNames[browser] : "자동"})
+                </summary>
+                <div className="account-actions" style={{ flexDirection: "column", alignItems: "stretch" }}>
+                  <label>
+                    브라우저
+                    <select
+                      value={browser ?? ""}
+                      disabled={!choices?.length}
+                      onChange={(e) => {
+                        const next = e.target.value as Browser
+                        setBrowser(next)
+                        if (next === "default") setIsolatedBrowser(false)
+                      }}
+                    >
+                      {choices?.map((item) => (
+                        <option key={item} value={item}>
+                          {browserNames[item]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {browser && browser !== "default" && (
+                    <label className="inline">
+                      <input
+                        type="checkbox"
+                        checked={isolatedBrowser}
+                        disabled={waiting}
+                        onChange={(e) => setIsolatedBrowser(e.target.checked)}
+                      />
+                      이 계정만 분리된 새 브라우저 창으로 열기 (같은 서비스의 여러 계정 분리용)
+                    </label>
+                  )}
+                </div>
+              </details>
               {choices && !choices.length && (
                 <ErrorLine text="Edge 또는 Chrome을 설치한 뒤 앱을 다시 여세요." />
               )}
               <p className="account-hint">
                 <Users />
-                Claude, Codex(GPT), Antigravity/Gemini, Command Code 로컬 CLI를 연동하면 일반 CLI와 동일한
-                사용량으로 작업하다가 한도 소진 시 다음 계정으로 자동 인계됩니다.
+                로그인 후 한도가 소진되면 다음 연동 계정으로 대화 문맥을 이어서 자동 전환합니다.
               </p>
             </>
           ) : (

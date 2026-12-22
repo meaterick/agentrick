@@ -11,6 +11,7 @@ import {
   type Values,
   type Workflow,
 } from "../shared/model.ts"
+import { isProvider, MODEL_ID_PATTERN, type Provider } from "../shared/cloud.ts"
 import { example } from "../shared/example.ts"
 import { inputsFor, validate } from "../shared/graph.ts"
 import { catalog, defaults, verifyProfiles } from "../shared/profiles.ts"
@@ -112,6 +113,9 @@ export class Runtime implements Operations {
     } else if (!this.remote && previous?.cloudAccount) {
       session.cloudAccount = previous.cloudAccount
       if (previous.direct) session.direct = true
+    }
+    if (!this.remote && previous?.models && Object.keys(previous.models).length) {
+      session.models = { ...previous.models }
     }
     this.store.put("sessions", session)
     this.store.put("settings", { id: "desktop", session: session.id })
@@ -242,6 +246,23 @@ export class Runtime implements Operations {
     )
     this.store.get("resources", resource)
     const session = { ...this.store.get("sessions", id), resource, files, profiles: verifyProfiles(settings) }
+    this.store.put("sessions", session)
+    return session
+  }
+  set_session_model(id: string, provider: Provider, model: string) {
+    check(isProvider(provider), "지원하지 않는 AI 서비스입니다.")
+    check(typeof model === "string", "모델 이름을 확인하세요.")
+    const trimmed = model.trim()
+    if (trimmed) {
+      check(MODEL_ID_PATTERN.test(trimmed), "모델 이름을 확인하세요.")
+    }
+    const existing = this.store.get("sessions", id)
+    const nextModels: Partial<Record<Provider, string>> = { ...(existing.models ?? {}) }
+    if (trimmed) nextModels[provider] = trimmed
+    else delete nextModels[provider]
+    const session: Session = { ...existing }
+    if (Object.keys(nextModels).length) session.models = nextModels
+    else delete session.models
     this.store.put("sessions", session)
     return session
   }
@@ -435,6 +456,12 @@ export function dispatch(runtime: Runtime, method: string, args: unknown[]) {
       return runtime.session(...(args as Parameters<Operations["session"]>))
     case "configure_session":
       return runtime.configure_session(...(args as Parameters<Operations["configure_session"]>))
+    case "set_session_model":
+      return runtime.set_session_model(
+        String(args[0]),
+        args[1] as Provider,
+        String(args[2] ?? ""),
+      )
     case "list_folder_files":
       return runtime.list_folder_files(String(args[0]))
     case "read_folder_file":

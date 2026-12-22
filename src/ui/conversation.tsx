@@ -179,10 +179,14 @@ function EventLine({ line, busy, inspect }: { line: Line; busy: boolean; inspect
   const baseProfile = isProvider(rawProfile)
     ? providers[rawProfile].name
     : catalog[rawProfile]?.name || rawProfile
-  const profile =
+  const accountLabel =
     typeof body.accountName === "string" && body.accountName
       ? `${baseProfile} · ${body.accountName}`
       : baseProfile
+  const profile =
+    typeof body.model === "string" && body.model
+      ? `${accountLabel} · ${body.model}`
+      : accountLabel
   const time = new Date(stamp * 1000).toLocaleTimeString("ko-KR", {
     hour: "2-digit",
     minute: "2-digit",

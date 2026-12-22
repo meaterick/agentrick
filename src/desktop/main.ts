@@ -140,6 +140,8 @@ async function request(local: Runtime, method: string, args: unknown[]) {
       return cloud.selectAutoSwitch(String(args[0]), args[1] === true)
     case "pool_status":
       return router.poolStatus(args[0] === true)
+    case "list_models":
+      return router.listModels(args[0] as Provider)
     case "detect_accounts":
       return router.detectAccounts()
     case "auto_sync":

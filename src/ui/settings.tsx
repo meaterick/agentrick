@@ -18,6 +18,7 @@ import {
   Zap,
 } from "lucide-react"
 import {
+  MODEL_PRESETS,
   providers,
   type AgentMode,
   type FailoverConfig,
@@ -45,13 +46,6 @@ const EFFORT_PILLS: { id: ReasoningEffort; label: string }[] = [
   { id: "high", label: "High" },
   { id: "max", label: "Max" },
 ]
-
-const MODEL_PRESETS: Record<Provider, string[]> = {
-  claude: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
-  codex: ["gpt-5.4", "gpt-5.3-codex", "o4-mini"],
-  gemini: ["gemini-3.1-pro", "gemini-2.5-pro", "gemini-2.5-flash"],
-  command: ["deepseek-v3", "deepseek-r1", "qwen3-coder"],
-}
 
 export function ProfileOrder({
   settings,
@@ -192,7 +186,7 @@ export function Settings({
     const out: Partial<Record<Provider, boolean>> = {}
     for (const key of Object.keys(MODEL_PRESETS) as Provider[]) {
       const val = overview.failover.models?.[key]
-      if (val && !MODEL_PRESETS[key].includes(val)) out[key] = true
+      if (val && !MODEL_PRESETS[key].some((m) => m.id === val)) out[key] = true
     }
     return out
   })
@@ -445,7 +439,8 @@ export function Settings({
                   {(["claude", "codex", "gemini", "command"] as Provider[]).map((prov) => {
                     const currentModel = config.models?.[prov] ?? ""
                     const presets = MODEL_PRESETS[prov]
-                    const isCustom = !!customModels[prov] || (!!currentModel && !presets.includes(currentModel))
+                    const isCustom =
+                      !!customModels[prov] || (!!currentModel && !presets.some((m) => m.id === currentModel))
                     return (
                       <div key={prov} className="model-row">
                         <strong>{providers[prov].name}</strong>
@@ -467,8 +462,8 @@ export function Settings({
                         >
                           <option value="">CLI 기본값 (권장)</option>
                           {presets.map((m) => (
-                            <option key={m} value={m}>
-                              {m}
+                            <option key={m.id} value={m.id}>
+                              {m.label}
                             </option>
                           ))}
                           <option value="__custom__">직접 입력…</option>

@@ -1161,9 +1161,30 @@ dialog.wide {
 .ai-picker {
   font-weight: 600;
   min-width: 112px;
-  max-width: 220px;
+  max-width: 210px;
   width: auto;
   text-overflow: ellipsis;
+}
+.model-picker {
+  min-width: 105px;
+  max-width: 185px;
+  width: auto;
+  text-overflow: ellipsis;
+}
+.model-custom-input {
+  width: 165px !important;
+  height: 28px;
+  padding: 2px 8px !important;
+  font-size: 12.5px;
+  border-radius: 7px;
+  background: var(--message) !important;
+  color: var(--foreground) !important;
+  border: 1px solid var(--terminal-accent) !important;
+}
+.capabilities-panel.compact {
+  border: 0;
+  padding: 2px 0 0;
+  background: transparent;
 }
 .home-connect-strip {
   order: 0;
