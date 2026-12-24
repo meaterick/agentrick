@@ -2,6 +2,7 @@ import { createRoot } from "react-dom/client"
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ClipboardEvent,
@@ -360,6 +361,23 @@ function App() {
       cancelled = true
     }
   }, [overview?.remote, codexAccountId, showModels])
+
+  // The new-session composer is centered, so only part of the viewport is above it.
+  useLayoutEffect(() => {
+    const shell = composerAreaRef.current
+    if (!openMenu || !shell) return
+    const measure = () => shell.style.setProperty("--composer-top", shell.getBoundingClientRect().top + "px")
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(shell)
+    if (shell.parentElement) observer.observe(shell.parentElement)
+    window.addEventListener("resize", measure)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener("resize", measure)
+      shell.style.removeProperty("--composer-top")
+    }
+  }, [openMenu])
 
   // Close floating composer menus when clicking outside or pressing Escape.
   useEffect(() => {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { _electron, type Page } from "playwright-core"
+import { _electron, type ElectronApplication, type Page } from "playwright-core"
 import electron from "electron"
 
 const dir = await mkdtemp(join(tmpdir(), "agentrick desktop "))
@@ -13,7 +13,7 @@ const capture = async (page: Page, name: string) => {
   await page.waitForTimeout(400)
   await page.screenshot({ path: join(process.env.AGENTRICK_CAPTURES, name + ".png") })
 }
-async function run(test: (page: Page) => Promise<void>) {
+async function run(test: (page: Page, app: ElectronApplication) => Promise<void>) {
   const packaged = process.env.AGENTRICK_EXE
   const app = await _electron.launch({
     executablePath: packaged || String(electron),
@@ -39,7 +39,7 @@ async function run(test: (page: Page) => Promise<void>) {
       await page.evaluate(() => typeof (window as Window & { require?: unknown }).require),
       "undefined",
     )
-    await test(page).catch(async (error) => {
+    await test(page, app).catch(async (error) => {
       await capture(page, "failure")
       throw error
     })
@@ -143,7 +143,7 @@ try {
     await page.getByText("작업 연결됨").waitFor()
     await capture(page, "cloud")
   })
-  await run(async (page) => {
+  await run(async (page, app) => {
     await page.getByText("작업 연결됨").waitFor()
     await page.getByTitle("클라우드 작업 링크").click()
     assert.equal(await page.getByLabel("작업 주소").inputValue(), "https://claude.ai/code/session_1234567890")
@@ -211,11 +211,23 @@ try {
     await modelPopover.getByText("DeepSeek V3").waitFor()
     await modelPopover.getByRole("radio", { name: "최대" }).click()
     await capture(page, "model-popover")
+    const originalSize = await app.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows()[0]
+      const size = win.getSize()
+      win.setSize(980, 650)
+      return size
+    })
+    await page.waitForFunction(() => window.innerHeight <= 650)
     await modelPopover.getByRole("tab", { name: "Codex" }).click()
+    const menuBox = await modelPopover.boundingBox()
+    assert.ok(menuBox && menuBox.y >= 44, "Model picker must stay below the title bar")
     await modelPopover.getByText("GPT-6.1-Sol", { exact: true }).waitFor()
     await capture(page, "codex-models")
     await modelPopover.getByText("GPT-6.3-Astra (기본)", { exact: true }).click()
     await modelBtn.filter({ hasText: "GPT-6.3-Astra" }).waitFor()
+    await app.evaluate(({ BrowserWindow }, [width, height]) => {
+      BrowserWindow.getAllWindows()[0].setSize(width, height)
+    }, originalSize)
     await modelBtn.click()
     await modelPopover.getByRole("button", { name: /Opus \(최신\)/ }).click()
     await page.getByRole("button", { name: "동작 모델 선택" }).filter({ hasText: "Opus (최신)" }).waitFor()
