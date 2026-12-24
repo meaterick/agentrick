@@ -51,30 +51,12 @@ export const AGENT_MODE_LIST: {
   desc: string
   requiresWrite?: boolean
 }[] = [
-  { value: "auto", short: "자동", label: "자동 에이전트", desc: "도구·파일 작업을 자동으로 진행", requiresWrite: true },
+  { value: "auto", short: "자동", label: "자동 에이전트", desc: "폴더 안에서 작업하고 추가 권한은 요청", requiresWrite: true },
   { value: "accept-edits", short: "편집 허용", label: "편집 허용", desc: "파일 수정만 자동 승인", requiresWrite: true },
   { value: "plan", short: "계획·읽기", label: "계획 · 읽기 전용", desc: "파일을 수정하지 않고 분석·설계" },
-  { value: "full-auto", short: "전체 허용", label: "전체 허용", desc: "모든 도구와 명령을 무확인 실행", requiresWrite: true },
+  { value: "full-auto", short: "전체 허용", label: "전체 허용", desc: "로컬 명령 자동 실행 · 외부 도구는 승인 필요 시 확인", requiresWrite: true },
   { value: "chat", short: "텍스트만", label: "텍스트 대화만", desc: "도구 실행 없이 순수 대화만" },
 ]
-
-export function mergeProviderModels(provider: Provider, discovered?: ModelOption[]): ModelOption[] {
-  const presets = MODEL_PRESETS[provider]
-  if (!discovered?.length) return presets
-  const seen = new Set<string>()
-  const merged: ModelOption[] = []
-  for (const item of discovered) {
-    if (seen.has(item.id)) continue
-    seen.add(item.id)
-    merged.push(item)
-  }
-  for (const item of presets) {
-    if (seen.has(item.id)) continue
-    seen.add(item.id)
-    merged.push(item)
-  }
-  return merged
-}
 
 export function displayModelLabel(
   provider: Provider | undefined,
@@ -83,7 +65,7 @@ export function displayModelLabel(
 ): string {
   if (!provider) return "모델 선택"
   if (!modelId) return `${providers[provider].name} · 자동`
-  const list = mergeProviderModels(provider, discovered?.[provider])
+  const list = discovered?.[provider] ?? MODEL_PRESETS[provider]
   const found = list.find((item) => item.id === modelId)
   if (found) return found.label.replace(/\s*\(기본\)$/, "")
   return modelId
@@ -402,6 +384,7 @@ export function ModelEffortPopover({
   const [customProvider, setCustomProvider] = useState<Provider>(activeProvider ?? "claude")
   const [customText, setCustomText] = useState("")
 
+  const isSignedIn = (a: WebAccount) => poolById.get(a.id)?.signedIn
   const accountsByProvider = new Map<Provider, WebAccount[]>()
   for (const prov of ALL_PROVIDERS) {
     accountsByProvider.set(
@@ -455,7 +438,7 @@ export function ModelEffortPopover({
             gemini: "Gemini",
             command: "Command",
           }
-          const connected = (accountsByProvider.get(prov)?.length ?? 0) > 0
+          const connected = accountsByProvider.get(prov)?.some(isSignedIn)
           return (
             <button
               key={prov}
@@ -475,14 +458,14 @@ export function ModelEffortPopover({
       <div className="model-scroll-list">
         {visibleProviders.map((prov) => {
           const provAccounts = accountsByProvider.get(prov) ?? []
-          const connected = provAccounts.length > 0
-          const eligibleAcc = provAccounts.find((a) => poolById.get(a.id)?.eligible) ?? provAccounts[0]
+          const eligibleAcc = provAccounts.find((a) => poolById.get(a.id)?.eligible) ?? provAccounts.find(isSignedIn)
+          const connected = !!eligibleAcc
           const accPool = eligibleAcc ? poolById.get(eligibleAcc.id) : undefined
           const rem =
             accPool?.remaining && accPool.remaining.length > 0
               ? Math.min(...accPool.remaining)
               : undefined
-          const allModels = mergeProviderModels(prov, providerModels[prov])
+          const allModels = providerModels[prov] ?? MODEL_PRESETS[prov]
           const currentSessionModel = sessionModels?.[prov] ?? ""
           const currentGlobalModel = globalModels?.[prov] ?? ""
           const effectiveProvModel = currentSessionModel || currentGlobalModel

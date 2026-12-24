@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { Runtime } from "../src/core/runtime.ts"
 import type { ProviderAdapter, ProviderTurnOptions } from "../src/desktop/cli.ts"
 import { Subscriptions, type Rpc } from "../src/desktop/codex.ts"
-import { FeatureManager, matchDeniedCommand, parseCommandLine } from "../src/desktop/features.ts"
+import { FeatureManager, matchDeniedCommand, parseCommandLine, sessionImagePath } from "../src/desktop/features.ts"
 import { RemoteServerManager, validateWebhookUrl } from "../src/desktop/remote_server.ts"
 import { ProviderRouter } from "../src/desktop/router.ts"
 import { SchedulerManager, computeNextRun, validateCron } from "../src/desktop/scheduler.ts"
@@ -95,6 +95,9 @@ test("image attachments, auto checkpoints & rewind, session fork & context compa
     ).toString("base64")
     const att = features.saveAttachment(session.id, "ui-bug.png", "image/png", tinyPng)
     assert.ok(existsSync(att.path))
+    assert.ok(existsSync(sessionImagePath(app.data, session.id, att)))
+    assert.throws(() => sessionImagePath(app.data, session.id, { ...att, path: path.join(repoDir, "app.ts") }))
+    assert.throws(() => sessionImagePath(app.data, session.id, { ...att, id: "../other" }))
     assert.ok(att.previewDataUrl?.startsWith("data:image/png;base64,"))
     assert.throws(() => features.saveAttachment(session.id, "bad.svg", "image/svg+xml", tinyPng))
 

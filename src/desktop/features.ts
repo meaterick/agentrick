@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process"
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -57,6 +58,17 @@ const MAX_CHECKPOINT_FILES = 150
 const MAX_CHECKPOINT_FILE_BYTES = 1024 * 1024
 const MAX_CHECKPOINTS_PER_SESSION = 30
 const RULE_FILES = ["CLAUDE.md", "AGENTS.md", "GEMINI.md"] as const
+
+export function sessionImagePath(data: string, sessionId: string, image: AttachmentRef) {
+  const ext = ALLOWED_IMAGE_MIMES[image.mime]
+  const error = "이 세션에 저장된 이미지가 아닙니다. 다시 첨부하세요."
+  check(ext && /^[a-f0-9]{32}$/.test(image.id), error)
+  const root = directory(path.join(data, "attachments", sessionId))
+  const file = path.join(root, `${image.id}.${ext}`)
+  const stat = lstatSync(file, { throwIfNoEntry: false })
+  check(stat?.isFile() && stat.nlink === 1 && stat.size <= MAX_ATTACHMENT_BYTES && sameFsPath(file, image.path), error)
+  return file
+}
 
 function isSafeRelPath(relPath: string): boolean {
   try {

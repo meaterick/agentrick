@@ -189,21 +189,23 @@ function App() {
   const composerAreaRef = useRef<HTMLDivElement>(null)
   const speechRef = useRef<SpeechRecognitionLike | null>(null)
   const syncedOnStart = useRef(false)
-  const fetchedProvidersRef = useRef<Set<Provider>>(new Set())
   const prevBusyRef = useRef(false)
   const steerPendingRef = useRef<Record<string, boolean>>({})
   const [revision, setRevision] = useState(0)
 
   const sessionId = overview?.selected
   const session = overview?.sessions.find((s) => s.id === sessionId)
+  const accountById = new Map(overview?.accounts.map((item) => [item.id, item]))
+  const poolById = new Map(pool.map((item) => [item.accountId, item]))
+  const linkedAccounts = (overview?.failover.order ?? [])
+    .map((id) => accountById.get(id))
+    .filter((item): item is NonNullable<typeof item> => !!item)
   const autoSwitch = !!session?.autoSwitch
   const account = autoSwitch ? undefined : overview?.accounts.find((a) => a.id === session?.cloudAccount)
   const activeAutoAccount = autoSwitch
     ? overview?.accounts.find((a) => a.id === session?.activeAccount)
     : undefined
-  const firstLinkedAccount = overview?.failover.order
-    .map((id) => overview.accounts.find((a) => a.id === id))
-    .find((a): a is NonNullable<typeof a> => !!a)
+  const firstLinkedAccount = linkedAccounts[0]
   const activeProvider: Provider | undefined = autoSwitch
     ? (activeAutoAccount?.provider ?? firstLinkedAccount?.provider)
     : account && session?.direct
@@ -328,21 +330,25 @@ function App() {
     return () => window.clearInterval(timer)
   }, [paused?.resumeAt])
 
-  // Pre-fetch live models for ALL connected providers (never locked to a single active provider).
-  const connectedProviderKey = overview
-    ? [...new Set(overview.accounts.map((a) => a.provider))].sort().join(",")
-    : ""
+  // Probe the same profile that will run the selected model.
+  function modelAccount(provider: Provider) {
+    if (!overview) return
+    if (session?.direct && account?.provider === provider) return account
+    const matching = overview.accounts.filter((a) => a.provider === provider)
+    const ordered = linkedAccounts.filter((a) => a.provider === provider)
+    const eligible = (a: Overview["accounts"][number]) => poolById.get(a.id)?.eligible
+    return ordered.find(eligible) ?? ordered[0] ?? matching.find(eligible) ?? matching[0]
+  }
+  const codexAccountId = modelAccount("codex")?.id
+  const showModels = openMenu === "model" || panel === "settings"
   useEffect(() => {
-    if (!overview || overview.remote) return
-    const providersToFetch: Provider[] =
-      openMenu === "model"
-        ? ALL_PROVIDERS
-        : [...new Set(overview.accounts.map((a) => a.provider))]
+    setProviderModels((old) => ({ ...old, codex: undefined }))
+  }, [codexAccountId])
+  useEffect(() => {
+    if (overview?.remote !== false || !showModels) return
     let cancelled = false
-    for (const prov of providersToFetch) {
-      if (fetchedProvidersRef.current.has(prov)) continue
-      fetchedProvidersRef.current.add(prov)
-      void call("list_models", prov)
+    for (const prov of ALL_PROVIDERS) {
+      void call("list_models", prov, prov === "codex" ? codexAccountId : undefined)
         .then((list) => {
           if (!cancelled && list.length) {
             setProviderModels((old) => ({ ...old, [prov]: list }))
@@ -353,7 +359,7 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [overview?.remote, connectedProviderKey, openMenu])
+  }, [overview?.remote, codexAccountId, showModels])
 
   // Close floating composer menus when clicking outside or pressing Escape.
   useEffect(() => {
@@ -860,11 +866,6 @@ function App() {
   const sessionName = session.name === "New session" ? "새 세션" : session.name
   const folderName = resource?.id === "demo" ? "예제 프로젝트" : resource?.name
   const localProfileName = catalog[session.profiles.order[0]]?.name ?? session.profiles.order[0]
-  const accountById = new Map(overview.accounts.map((item) => [item.id, item]))
-  const poolById = new Map(pool.map((item) => [item.accountId, item]))
-  const linkedAccounts = overview.failover.order
-    .map((id) => accountById.get(id))
-    .filter((item): item is NonNullable<typeof item> => !!item)
   const readyPoolCount = overview.failover.order.filter((id) => poolById.get(id)?.eligible).length
   const readyAccounts = overview.accounts.filter((a) => poolById.get(a.id)?.eligible)
   const directAccounts =
@@ -907,15 +908,7 @@ function App() {
     void attempt(async () => {
       await call("set_session_model", session.id, targetProvider, modelId)
 
-      const matchingOrder = overview.failover.order
-        .map((id) => accountById.get(id))
-        .filter((a): a is NonNullable<typeof a> => !!a && a.provider === targetProvider)
-      const matchingAll = overview.accounts.filter((a) => a.provider === targetProvider)
-      const targetAccount =
-        matchingOrder.find((a) => poolById.get(a.id)?.eligible) ??
-        matchingOrder[0] ??
-        matchingAll.find((a) => poolById.get(a.id)?.eligible) ??
-        matchingAll[0]
+      const targetAccount = modelAccount(targetProvider)
 
       if (!targetAccount) {
         await refresh()
@@ -1981,6 +1974,7 @@ function App() {
         panel && (
           <Settings
             panel={panel}
+            providerModels={providerModels}
             overview={overview}
             session={session}
             version={version}

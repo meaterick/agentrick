@@ -24,6 +24,7 @@ import {
   providers,
   type AgentMode,
   type FailoverConfig,
+  type ModelOption,
   type Provider,
   type ReasoningEffort,
 } from "../shared/cloud.ts"
@@ -35,10 +36,10 @@ import { CustomizationsTab, SecurityRemoteTab } from "./settings_advanced.tsx"
 const available = Object.entries(catalog).filter(([, item]) => !item.reason)
 
 const AGENT_MODE_CARDS: { id: AgentMode; title: string; desc: string }[] = [
-  { id: "auto", title: "자동 에이전트", desc: "파일 편집·안전 명령·MCP를 자동으로 수행" },
+  { id: "auto", title: "자동 에이전트", desc: "폴더 안에서 작업하고 Codex 추가 권한은 요청" },
   { id: "accept-edits", title: "편집 허용", desc: "워크스페이스 파일 수정만 자동 허용" },
   { id: "plan", title: "계획·읽기 전용", desc: "파일 수정 없이 코드 분석과 계획 수립" },
-  { id: "full-auto", title: "전체 허용", desc: "신뢰 저장소 전용 · 모든 도구 자동 실행" },
+  { id: "full-auto", title: "전체 허용", desc: "신뢰 저장소 전용 · 로컬 명령 자동 실행" },
   { id: "chat", title: "텍스트 대화만", desc: "도구·파일 수정 없이 가벼운 텍스트 대화" },
 ]
 
@@ -151,6 +152,7 @@ const titles: Record<Panel, string> = {
 
 interface SettingsProps {
   panel: Panel
+  providerModels: Partial<Record<Provider, ModelOption[]>>
   overview: Overview
   session: Session
   version: string
@@ -165,6 +167,7 @@ interface SettingsProps {
 
 export function Settings({
   panel,
+  providerModels,
   overview,
   session,
   version,
@@ -188,14 +191,7 @@ export function Settings({
   const [savedNotice, setSavedNotice] = useState("")
   const [tab, setTab] = useState<SettingsTab>("automation")
   const [config, setConfig] = useState<FailoverConfig>(overview.failover)
-  const [customModels, setCustomModels] = useState<Partial<Record<Provider, boolean>>>(() => {
-    const out: Partial<Record<Provider, boolean>> = {}
-    for (const key of Object.keys(MODEL_PRESETS) as Provider[]) {
-      const val = overview.failover.models?.[key]
-      if (val && !MODEL_PRESETS[key].some((m) => m.id === val)) out[key] = true
-    }
-    return out
-  })
+  const [customModels, setCustomModels] = useState<Partial<Record<Provider, boolean>>>({})
   const [flow, setFlow] = useState<Workflow | undefined>(workflow)
   const [values, setValues] = useState<Values>({})
 
@@ -470,7 +466,7 @@ export function Settings({
                 <div className="model-grid">
                   {(["claude", "codex", "gemini", "command"] as Provider[]).map((prov) => {
                     const currentModel = config.models?.[prov] ?? ""
-                    const presets = MODEL_PRESETS[prov]
+                    const presets = providerModels[prov] ?? MODEL_PRESETS[prov]
                     const isCustom =
                       !!customModels[prov] || (!!currentModel && !presets.some((m) => m.id === currentModel))
                     return (

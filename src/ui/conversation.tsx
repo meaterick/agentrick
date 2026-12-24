@@ -321,15 +321,16 @@ function EventLine({
   }
   if (kind === "agent_tool_group" && tools?.length) {
     const lastTool = tools.at(-1)!
-    const anyRunning = busy && tools.some((t) => t.body.status === "running")
+    const anyRunning = busy && lastTool.body.status === "running"
+    const failed = tools.filter((t) => t.body.status === "error").length
     const lastSummary =
       typeof lastTool.body.summary === "string" && lastTool.body.summary ? ` ${lastTool.body.summary}` : ""
     return (
-      <details className="event-line agent_tool_group" open={anyRunning}>
+      <details className="event-line agent_tool_group" open={anyRunning || failed > 0}>
         <summary>
           {anyRunning ? <Loader2 size={14} className="spin" /> : <Wrench size={13} />}
           <span>
-            {anyRunning ? "실행 중" : "실행됨"} {String(lastTool.body.tool || "도구")}
+            {anyRunning ? "실행 중" : failed ? `실패·거절 ${failed}건` : "실행됨"} {String(lastTool.body.tool || "도구")}
             {tools.length > 1 ? ` 외 ${tools.length - 1}개` : ""}
             {lastSummary ? ` ·${lastSummary}` : ""}
           </span>
