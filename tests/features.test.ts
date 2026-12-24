@@ -141,7 +141,7 @@ test("image attachments, auto checkpoints & rewind, session fork & context compa
     assert.equal(stats.cacheHitRate, 33)
     assert.ok(stats.checkpointCount >= 1)
   } finally {
-    app.close()
+    await app.close()
     rmSync(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 })
   }
 })
@@ -225,7 +225,7 @@ test("Git actions, Worktree create/merge/remove, and Multi-AI Fan-out work safel
       await features.worktreeRemove(session.id, wtPath).catch(() => {})
     }
   } finally {
-    app.close()
+    await app.close()
     for (const wtPath of createdWorktrees) {
       rmSync(wtPath, { recursive: true, force: true })
     }
@@ -384,7 +384,7 @@ test("Skills, Unified Rules sync, MCP CRUD, Cross-AI Memory, Hooks, Safe Termina
     assert.ok(fixMsg.includes("초기화"))
     assert.equal(app.store.list("cooldowns").length, 0)
   } finally {
-    app.close()
+    await app.close()
     rmSync(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 })
   }
 })
@@ -540,8 +540,8 @@ test("SchedulerManager (cron/interval/one-off), RemoteServerManager Bearer auth,
     )
   } finally {
     scheduler.close()
-    remote.close()
-    app.close()
-    rmSync(root, { recursive: true, force: true })
+    await remote.stop().catch(() => {})
+    await app.close()
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 })
   }
 })
