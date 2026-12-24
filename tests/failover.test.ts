@@ -57,8 +57,9 @@ async function waitRun(app: Runtime, sessionId: string, runId: string, timeoutMs
 }
 
 async function waitState(app: Runtime, sessionId: string, runId: string, expected: string, timeoutMs = 6000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+  // The quota clock may be frozen. Keep polling deadlines on real elapsed time.
+  const deadline = performance.now() + timeoutMs
+  while (performance.now() < deadline) {
     const run = app.session(sessionId).runs.find((r) => r.id === runId)
     if (run?.state === expected) return run
     await sleep(25)
@@ -666,6 +667,8 @@ test("Codex -> Claude -> Gemini failover preserves partial output, deduplicates 
 })
 
 test("all-exhausted waits for earliest resetsAt and auto-resumes live and across restart, while cancel never fails over", async (t: TestContext) => {
+  // Advance only after observing "waiting", even when setup spans a second boundary.
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() })
   const folder = mkdtempSync(path.join(tmpdir(), "agentrick autoresume "))
   let app = new Runtime(folder)
   const { host } = makeHost()
@@ -738,6 +741,7 @@ test("all-exhausted waits for earliest resetsAt and auto-resumes live and across
   const run1 = app.send(sessionId, "Wait for earliest reset")
   const waiting1 = await waitState(app, sessionId, run1, "waiting")
   assert.equal(waiting1.resumeAt, codexResetUntil)
+  t.mock.timers.tick(1100)
   const completed1 = await waitState(app, sessionId, run1, "complete", 5000)
   assert.equal(completed1.activeAccount, codexAcc.id)
   assert.ok(app.session(sessionId).events.some((e) => e.kind === "auto_resume" && e.run === run1))
@@ -761,6 +765,7 @@ test("all-exhausted waits for earliest resetsAt and auto-resumes live and across
   app.engine.direct = router.direct
   app.engine.syncAutoResume()
 
+  t.mock.timers.tick(2100)
   const completed2 = await waitState(app, sessionId, run2, "complete", 6000)
   assert.equal(completed2.activeAccount, codexAcc.id)
 
@@ -776,7 +781,7 @@ test("all-exhausted waits for earliest resetsAt and auto-resumes live and across
   claudeResetUntil = now3 + 600
   const run3 = app.send(sessionId, "Manual resume only")
   await waitState(app, sessionId, run3, "waiting")
-  await sleep(1400)
+  t.mock.timers.tick(1100)
   assert.equal(app.session(sessionId).runs.find((r) => r.id === run3)?.state, "waiting")
   app.control(run3, "resume")
   const completed3 = await waitState(app, sessionId, run3, "complete", 4000)
