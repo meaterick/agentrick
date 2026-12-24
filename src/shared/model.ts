@@ -1,4 +1,5 @@
 import type { CloudOperations, FailoverConfig, Provider, TokenUsage, WebAccount } from "./cloud.ts"
+import type { AttachmentRef, FeatureOperations } from "./features.ts"
 
 export type Values = Record<string, string | number | boolean>
 export type PortType = "text" | "int" | "bool"
@@ -68,6 +69,9 @@ export interface Session {
   cloudAccount?: string
   cloudLinks?: Record<string, string>
   models?: Partial<Record<Provider, string>>
+  worktreeBranch?: string
+  compactedBeforeSeq?: number
+  compactedSummary?: string
   updatedAt?: number
   id: string
   name: string
@@ -154,7 +158,7 @@ export interface Operations {
   read_folder_file: (resourceId: string, relPath: string) => { path: string; content: string; truncated: boolean }
   set_folder_write: (resourceId: string, write: boolean) => Resource
   delete_folder: (resourceId: string) => boolean
-  send: (session: string, prompt: string) => string
+  send: (session: string, prompt: string, attachments?: AttachmentRef[]) => string
   workflow: (id: string) => Workflow
   save_workflow: (
     graph: Graph,
@@ -166,7 +170,7 @@ export interface Operations {
   control: (id: string, action: Action, node?: string) => string
 }
 export type Update = { version: string; available?: string; installed: boolean }
-export interface DesktopOperations extends Operations, CloudOperations {
+export interface DesktopOperations extends Operations, CloudOperations, FeatureOperations {
   choose_folder: () => Resource | null
   show_folder: (id: string) => void
   open_data_folder: () => void

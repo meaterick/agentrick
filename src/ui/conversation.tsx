@@ -168,7 +168,17 @@ function AssistantMessage({
   )
 }
 
-function EventLine({ line, busy, inspect }: { line: Line; busy: boolean; inspect: () => void }) {
+function EventLine({
+  line,
+  busy,
+  inspect,
+  onRewind,
+}: {
+  line: Line
+  busy: boolean
+  inspect: () => void
+  onRewind?: (checkpointId: string) => void
+}) {
   const {
     entry: { kind, body, stamp },
     text,
@@ -224,12 +234,88 @@ function EventLine({ line, busy, inspect }: { line: Line; busy: boolean; inspect
         </span>
       </section>
     )
-  if (kind === "user")
+  if (kind === "user") {
+    const attachments = Array.isArray(body.attachments)
+      ? (body.attachments as { id?: string; name?: string; previewDataUrl?: string }[])
+      : []
     return (
       <div className="user-line">
-        <div>{text}</div>
+        <div>
+          {attachments.length > 0 && (
+            <div className="user-attachments">
+              {attachments.map((att, idx) => (
+                <figure key={att.id || idx} className="user-att-chip">
+                  {att.previewDataUrl ? (
+                    <img src={att.previewDataUrl} alt={att.name || "첨부 이미지"} />
+                  ) : (
+                    <span>🖼 {att.name || "이미지"}</span>
+                  )}
+                </figure>
+              ))}
+            </div>
+          )}
+          {text}
+        </div>
       </div>
     )
+  }
+  if (kind === "checkpoint") {
+    const cpId = String(body.checkpointId || "")
+    const count = Number(body.fileCount ?? 0)
+    return (
+      <div className="checkpoint-line">
+        <RotateCcw size={13} />
+        <span>체크포인트 저장됨 ({count}개 파일)</span>
+        {cpId && onRewind && (
+          <button
+            type="button"
+            className="checkpoint-rewind-btn"
+            disabled={busy}
+            onClick={() => onRewind(cpId)}
+          >
+            이 시점으로 되돌리기
+          </button>
+        )}
+      </div>
+    )
+  }
+  if (kind === "rewind") {
+    return (
+      <div className="checkpoint-line restored">
+        <RotateCcw size={13} />
+        <span>
+          체크포인트 복원 완료 · 복원 {Number(body.restored ?? 0)}개 / 신규 정리 {Number(body.removed ?? 0)}개
+        </span>
+      </div>
+    )
+  }
+  if (kind === "compact") {
+    return (
+      <details className="event-line compact">
+        <summary>
+          <Box size={14} />
+          <span>컨텍스트 압축 완료 · 이전 메시지 {Number(body.count ?? 0)}개 요약됨</span>
+          <ChevronRight size={13} />
+        </summary>
+        <pre>{String(body.summary || "")}</pre>
+      </details>
+    )
+  }
+  if (kind === "hook") {
+    const ok = body.ok === true
+    return (
+      <details className={"event-line hook " + (ok ? "ok" : "err")}>
+        <summary>
+          <Terminal size={14} />
+          <span>
+            훅 · {String(body.name || "Hook")} ({String(body.event || "")}) — {ok ? "통과" : `실패 (${String(body.code ?? "")})`}
+          </span>
+          <ChevronRight size={13} />
+        </summary>
+        <pre>{String(body.output || "(출력 없음)")}</pre>
+      </details>
+    )
+  }
   if (kind === "stream") {
     return <AssistantMessage profile={profile} time={time} text={text} usage={usage} />
   }
@@ -357,10 +443,12 @@ export function ConversationLog({
   events,
   busy,
   inspect,
+  onRewind,
 }: {
   events: Entry[]
   busy: boolean
   inspect: (id: string) => void
+  onRewind?: (checkpointId: string) => void
 }) {
   const log = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
@@ -377,7 +465,13 @@ export function ConversationLog({
     >
       <div className="conversation">
         {lines(events).map((line) => (
-          <EventLine key={line.entry.seq} line={line} busy={busy} inspect={() => inspect(line.entry.run)} />
+          <EventLine
+            key={line.entry.seq}
+            line={line}
+            busy={busy}
+            inspect={() => inspect(line.entry.run)}
+            onRewind={onRewind}
+          />
         ))}
         {busy && (
           <div className="typing">

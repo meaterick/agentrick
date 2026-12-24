@@ -6,14 +6,25 @@ import {
   ChevronRight,
   Copy,
   Cpu,
+  ExternalLink,
   FileCode2,
   FileDiff,
   Folder,
   FolderOpen,
   GitBranch,
+  GitCommitHorizontal,
+  GitMerge,
+  Globe,
+  MessageSquarePlus,
+  Monitor,
+  Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
+  Smartphone,
+  Terminal,
+  Trash2,
   X,
 } from "lucide-react"
 import {
@@ -23,11 +34,12 @@ import {
   type WebAccount,
   type WorkspaceChanges,
 } from "../shared/cloud.ts"
+import type { TerminalResult, WorktreeInfo } from "../shared/features.ts"
 import type { Resource, Session } from "../shared/model.ts"
 import { call, IconButton, message } from "./common.tsx"
 import { ServiceMark } from "./cloud.tsx"
 
-type WorkspaceTab = "files" | "changes" | "ais"
+type WorkspaceTab = "files" | "changes" | "terminal" | "preview" | "ais"
 
 type Props = {
   session: Session
@@ -39,6 +51,8 @@ type Props = {
   busy: boolean
   remote?: boolean
   onInsertMention: (relPath: string) => void
+  onInsertPrompt: (snippet: string) => void
+  onRefreshApp: () => Promise<void>
   onOpenFiles: () => void
   onOpenAccounts: (tab?: "auto") => void
   onSelectAuto: () => Promise<void>
@@ -57,6 +71,18 @@ function countDiff(patch: string) {
   return { added, removed }
 }
 
+function isLocalhostUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw.trim())
+    return (
+      u.protocol === "http:" &&
+      (u.hostname === "localhost" || u.hostname === "127.0.0.1")
+    )
+  } catch {
+    return false
+  }
+}
+
 export function WorkspacePane({
   session,
   resource,
@@ -67,6 +93,8 @@ export function WorkspacePane({
   busy,
   remote,
   onInsertMention,
+  onInsertPrompt,
+  onRefreshApp,
   onOpenFiles,
   onOpenAccounts,
   onSelectAuto,
@@ -82,7 +110,24 @@ export function WorkspacePane({
   const [loadingPreview, setLoadingPreview] = useState(false)
   const [copiedFile, setCopiedFile] = useState(false)
   const [changes, setChanges] = useState<WorkspaceChanges>()
+  const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([])
   const [loadingChanges, setLoadingChanges] = useState(false)
+  const [commitMsg, setCommitMsg] = useState("")
+  const [gitBusy, setGitBusy] = useState(false)
+  const [gitNotice, setGitNotice] = useState("")
+
+  // In-app Terminal state
+  const [termCmd, setTermCmd] = useState("")
+  const [termRunning, setTermRunning] = useState(false)
+  const [termLog, setTermLog] = useState<TerminalResult[]>([])
+  const [termHistIdx, setTermHistIdx] = useState(-1)
+
+  // Localhost Web Preview state
+  const [previewUrlInput, setPreviewUrlInput] = useState("http://localhost:3000")
+  const [activePreviewUrl, setActivePreviewUrl] = useState("")
+  const [previewMobile, setPreviewMobile] = useState(false)
+  const [previewKey, setPreviewKey] = useState(0)
+
   const [error, setError] = useState("")
   const prevBusy = useRef(busy)
 
@@ -103,13 +148,18 @@ export function WorkspacePane({
   const loadChanges = useCallback(async () => {
     if (remote) {
       setChanges({ isGit: false, files: [] })
+      setWorktrees([])
       return
     }
     setLoadingChanges(true)
     setError("")
     try {
-      const next = await call("workspace_changes", session.id)
+      const [next, wts] = await Promise.all([
+        call("workspace_changes", session.id),
+        call("worktree_list", session.id).catch(() => []),
+      ])
       setChanges(next)
+      setWorktrees(wts)
     } catch (e) {
       setError(message(e))
     } finally {
@@ -136,6 +186,7 @@ export function WorkspacePane({
 
   useEffect(() => {
     setPreview(undefined)
+    setGitNotice("")
     void loadFiles()
     void loadChanges()
   }, [session.id, session.resource, loadFiles, loadChanges])
@@ -152,6 +203,39 @@ export function WorkspacePane({
       }
     }
   }, [busy, revision])
+
+  const runGitAction = async (work: () => Promise<void>) => {
+    setGitBusy(true)
+    setError("")
+    setGitNotice("")
+    try {
+      await work()
+      await loadChanges()
+      await loadFiles()
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setGitBusy(false)
+    }
+  }
+
+  const runTerminal = async () => {
+    const cmd = termCmd.trim()
+    if (!cmd || termRunning) return
+    setTermRunning(true)
+    setError("")
+    try {
+      const res = await call("terminal_run", session.id, cmd)
+      setTermLog((old) => [...old.slice(-30), res])
+      setTermCmd("")
+      setTermHistIdx(-1)
+      void loadChanges()
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setTermRunning(false)
+    }
+  }
 
   const folderLabel = resource?.id === "demo" ? "예제 프로젝트" : (resource?.name ?? "프로젝트 폴더")
   const filteredFiles = files.filter((item) => item.toLowerCase().includes(filter.trim().toLowerCase()))
@@ -185,14 +269,14 @@ export function WorkspacePane({
         <h3>작업 공간</h3>
         <IconButton title="작업 공간 닫기" icon={X} click={close} />
       </header>
-      <div className="workspace-tabs" role="tablist">
+      <div className="workspace-tabs five-tabs" role="tablist">
         <button
           role="tab"
           aria-selected={tab === "files"}
           className={tab === "files" ? "active" : ""}
           onClick={() => setTab("files")}
         >
-          <Folder size={14} />
+          <Folder size={13} />
           파일
         </button>
         <button
@@ -204,9 +288,27 @@ export function WorkspacePane({
             void loadChanges()
           }}
         >
-          <FileDiff size={14} />
+          <FileDiff size={13} />
           변경
           {changedCount > 0 && <span className="ws-badge">{changedCount}</span>}
+        </button>
+        <button
+          role="tab"
+          aria-selected={tab === "terminal"}
+          className={tab === "terminal" ? "active" : ""}
+          onClick={() => setTab("terminal")}
+        >
+          <Terminal size={13} />
+          터미널
+        </button>
+        <button
+          role="tab"
+          aria-selected={tab === "preview"}
+          className={tab === "preview" ? "active" : ""}
+          onClick={() => setTab("preview")}
+        >
+          <Globe size={13} />
+          프리뷰
         </button>
         <button
           role="tab"
@@ -214,13 +316,14 @@ export function WorkspacePane({
           className={tab === "ais" ? "active" : ""}
           onClick={() => setTab("ais")}
         >
-          <Cpu size={14} />
+          <Cpu size={13} />
           AI
           {readyCount > 0 && <span className="ws-badge ready">{readyCount}</span>}
         </button>
       </div>
 
       {error && <div className="ws-error">{error}</div>}
+      {gitNotice && <div className="ws-note ok">{gitNotice}</div>}
 
       <div className="workspace-body">
         {tab === "files" && (
@@ -343,6 +446,39 @@ export function WorkspacePane({
                   {changes?.isGit ? `변경 파일 ${changedCount}개` : "Git 저장소가 아님"}
                 </small>
               </div>
+              {changes?.isGit && resource?.write && (
+                <>
+                  <button
+                    className="ws-mini-btn"
+                    title="독립 Git Worktree 격리 세션 생성"
+                    disabled={gitBusy || busy}
+                    onClick={() =>
+                      void runGitAction(async () => {
+                        const res = await call("worktree_create", session.id)
+                        await onRefreshApp()
+                        setGitNotice(`Worktree 세션 생성: ${res.worktree.branch}`)
+                      })
+                    }
+                  >
+                    <GitBranch size={12} />
+                    Worktree
+                  </button>
+                  <button
+                    className="ws-mini-btn"
+                    title="GitHub PR 비교 페이지 열기"
+                    disabled={gitBusy}
+                    onClick={() =>
+                      void runGitAction(async () => {
+                        const res = await call("git_open_pr", session.id)
+                        setGitNotice(res.message)
+                      })
+                    }
+                  >
+                    <ExternalLink size={12} />
+                    PR
+                  </button>
+                </>
+              )}
               <IconButton
                 icon={RefreshCw}
                 title="변경 사항 새로고침"
@@ -350,6 +486,42 @@ export function WorkspacePane({
                 click={() => void loadChanges()}
               />
             </div>
+
+            {changes?.isGit && resource?.write && changedCount > 0 && (
+              <div className="ws-commit-bar">
+                <input
+                  value={commitMsg}
+                  placeholder="커밋 메시지 입력…"
+                  aria-label="Git 커밋 메시지"
+                  disabled={gitBusy}
+                  onChange={(e) => setCommitMsg(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && commitMsg.trim()) {
+                      void runGitAction(async () => {
+                        const res = await call("git_commit", session.id, commitMsg.trim())
+                        setCommitMsg("")
+                        setGitNotice(`커밋 완료: ${res.hash}`)
+                      })
+                    }
+                  }}
+                />
+                <button
+                  className="ws-mini-btn primary"
+                  disabled={gitBusy || !commitMsg.trim()}
+                  onClick={() =>
+                    void runGitAction(async () => {
+                      const res = await call("git_commit", session.id, commitMsg.trim())
+                      setCommitMsg("")
+                      setGitNotice(`커밋 완료: ${res.hash}`)
+                    })
+                  }
+                >
+                  <GitCommitHorizontal size={13} />
+                  커밋
+                </button>
+              </div>
+            )}
+
             <div className="ws-changes-list">
               {loadingChanges && !changes ? (
                 <p className="ws-empty">변경 사항 확인 중…</p>
@@ -373,17 +545,54 @@ export function WorkspacePane({
                         )}
                         <ChevronRight size={13} />
                       </summary>
+                      <div className="ws-diff-actions">
+                        <button
+                          type="button"
+                          className="ws-mini-btn"
+                          title="이 파일 변경에 대한 리뷰·수정 지시"
+                          onClick={() =>
+                            onInsertPrompt(`@${item.path} 변경 사항을 검토하고 수정해 줘: `)
+                          }
+                        >
+                          <MessageSquarePlus size={12} />
+                          리뷰 지시
+                        </button>
+                        {resource?.write && (
+                          <button
+                            type="button"
+                            className="ws-mini-btn"
+                            disabled={gitBusy || busy}
+                            title="이 파일 변경 되돌리기 (Revert)"
+                            onClick={() =>
+                              void runGitAction(async () => {
+                                await call("git_revert_file", session.id, item.path)
+                                setGitNotice(`되돌림: ${item.path}`)
+                              })
+                            }
+                          >
+                            <RotateCcw size={12} />
+                            되돌리기
+                          </button>
+                        )}
+                      </div>
                       <pre className="ws-diff-pre">
                         {item.diff.split("\n").map((s, idx) => (
                           <div
                             key={idx}
+                            title="클릭하여 이 줄에 대한 수정 코멘트 추가"
                             className={
-                              s.startsWith("+") && !s.startsWith("+++")
+                              "ws-diff-line " +
+                              (s.startsWith("+") && !s.startsWith("+++")
                                 ? "plus"
                                 : s.startsWith("-") && !s.startsWith("---")
                                   ? "minus"
-                                  : ""
+                                  : "")
                             }
+                            onClick={() => {
+                              if (s.trim()) {
+                                onInsertPrompt(`@${item.path} 변경 라인(\`${s.trim().slice(0, 70)}\`) 검토/수정: `)
+                              }
+                            }}
                           >
                             {s || " "}
                           </div>
@@ -399,8 +608,202 @@ export function WorkspacePane({
                     : "Git 저장소가 아닌 폴더입니다. AI가 파일을 수정하면 채팅창에 변경 diff 카드가 바로 표시됩니다."}
                 </p>
               )}
+
+              {worktrees.length > 1 && (
+                <div className="ws-worktrees">
+                  <div className="ws-subhead">Git Worktree ({worktrees.length})</div>
+                  {worktrees.map((wt) => (
+                    <div key={wt.path} className="ws-wt-row">
+                      <div className="ws-folder-meta">
+                        <strong>{wt.branch}</strong>
+                        <small>{wt.isMain ? "메인 저장소" : `격리 워크트리 · ${wt.head}`}</small>
+                      </div>
+                      {!wt.isMain && resource?.write && (
+                        <>
+                          <button
+                            type="button"
+                            className="ws-mini-btn"
+                            disabled={gitBusy}
+                            title="메인 브랜치에 병합"
+                            onClick={() =>
+                              void runGitAction(async () => {
+                                const res = await call("worktree_merge", session.id, wt.path)
+                                setGitNotice(res.message)
+                              })
+                            }
+                          >
+                            <GitMerge size={12} />
+                            병합
+                          </button>
+                          <IconButton
+                            icon={Trash2}
+                            title="Worktree 삭제"
+                            disabled={gitBusy}
+                            click={() =>
+                              void runGitAction(async () => {
+                                await call("worktree_remove", session.id, wt.path)
+                                await onRefreshApp()
+                                setGitNotice(`Worktree 정리 완료: ${wt.branch}`)
+                              })
+                            }
+                          />
+                        </>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </>
+        )}
+
+        {tab === "terminal" && (
+          <div className="ws-terminal">
+            <div className="ws-terminal-output">
+              {termLog.length === 0 ? (
+                <p className="ws-empty">
+                  작업 폴더(<code>{folderLabel}</code>)에서 안전하게 명령을 실행합니다.
+                  (보안 차단 목록 적용 · 예: <code>git status</code>, <code>npm test</code>)
+                </p>
+              ) : (
+                termLog.map((entry, idx) => (
+                  <div key={idx} className={"ws-term-entry" + (entry.code !== 0 ? " fail" : "")}>
+                    <div className="ws-term-head">
+                      <code>$ {entry.command}</code>
+                      <span className={"ws-term-code" + (entry.blocked ? " blocked" : entry.code === 0 ? " ok" : " err")}>
+                        {entry.blocked ? "차단됨" : `종료 ${entry.code ?? "타임아웃"} · ${entry.durationMs}ms`}
+                      </span>
+                    </div>
+                    {entry.stdout && <pre>{entry.stdout}</pre>}
+                    {entry.stderr && <pre className="err">{entry.stderr}</pre>}
+                    {entry.code !== 0 && !entry.blocked && (
+                      <button
+                        type="button"
+                        className="ws-mini-btn"
+                        onClick={() =>
+                          onInsertPrompt(
+                            `터미널 명령(\`${entry.command}\`) 실행 중 오류가 발생했습니다. 원인을 분석하고 수정해 줘:\n\`\`\`\n${(entry.stderr || entry.stdout).slice(0, 1400)}\n\`\`\``,
+                          )
+                        }
+                      >
+                        오류를 AI에게 보내기
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="ws-term-input-row">
+              <input
+                aria-label="내장 터미널 명령어"
+                placeholder="명령 입력 후 Enter (예: git status)"
+                value={termCmd}
+                disabled={termRunning}
+                onChange={(e) => setTermCmd(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault()
+                    void runTerminal()
+                  } else if (e.key === "ArrowUp" && termLog.length > 0) {
+                    e.preventDefault()
+                    const nextIdx = Math.min(termLog.length - 1, termHistIdx + 1)
+                    setTermHistIdx(nextIdx)
+                    setTermCmd(termLog[termLog.length - 1 - nextIdx].command)
+                  } else if (e.key === "ArrowDown" && termHistIdx >= 0) {
+                    e.preventDefault()
+                    const nextIdx = termHistIdx - 1
+                    setTermHistIdx(nextIdx)
+                    setTermCmd(nextIdx >= 0 ? termLog[termLog.length - 1 - nextIdx].command : "")
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="ws-mini-btn primary"
+                disabled={termRunning || !termCmd.trim()}
+                onClick={() => void runTerminal()}
+              >
+                <Play size={12} />
+                실행
+              </button>
+            </div>
+          </div>
+        )}
+
+        {tab === "preview" && (
+          <div className="ws-preview-pane">
+            <div className="ws-preview-bar">
+              <input
+                aria-label="로컬 웹 프리뷰 주소"
+                placeholder="http://localhost:3000"
+                value={previewUrlInput}
+                onChange={(e) => setPreviewUrlInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    if (isLocalhostUrl(previewUrlInput)) {
+                      setError("")
+                      setActivePreviewUrl(previewUrlInput.trim())
+                      setPreviewKey((k) => k + 1)
+                    } else {
+                      setError("보안을 위해 http://localhost 또는 http://127.0.0.1 주소만 미리 볼 수 있습니다.")
+                    }
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="ws-mini-btn primary"
+                onClick={() => {
+                  if (isLocalhostUrl(previewUrlInput)) {
+                    setError("")
+                    setActivePreviewUrl(previewUrlInput.trim())
+                    setPreviewKey((k) => k + 1)
+                  } else {
+                    setError("보안을 위해 http://localhost 또는 http://127.0.0.1 주소만 미리 볼 수 있습니다.")
+                  }
+                }}
+              >
+                열기
+              </button>
+              <IconButton
+                icon={previewMobile ? Monitor : Smartphone}
+                title={previewMobile ? "데스크톱 뷰" : "모바일 뷰"}
+                click={() => setPreviewMobile((v) => !v)}
+              />
+              <IconButton
+                icon={RefreshCw}
+                title="프리뷰 새로고침"
+                disabled={!activePreviewUrl}
+                click={() => setPreviewKey((k) => k + 1)}
+              />
+            </div>
+            {activePreviewUrl ? (
+              <>
+                <div className={"ws-preview-frame-wrap" + (previewMobile ? " mobile" : "")}>
+                  <iframe
+                    key={`${activePreviewUrl}:${previewKey}`}
+                    src={activePreviewUrl}
+                    title="로컬 개발 서버 프리뷰"
+                    sandbox="allow-scripts allow-forms allow-same-origin"
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="ws-mini-btn"
+                  onClick={() =>
+                    onInsertPrompt(`로컬 프리뷰(${activePreviewUrl}, ${previewMobile ? "모바일" : "데스크톱"} 뷰)의 UI/동작을 개선해 줘: `)
+                  }
+                >
+                  현재 프리뷰 컨텍스트를 프롬프트에 넣기
+                </button>
+              </>
+            ) : (
+              <p className="ws-empty">
+                로컬 개발 서버 주소(예: <code>http://localhost:3000</code>, <code>http://localhost:5173</code>)를 입력하고
+                <b> 열기</b>를 누르면 앱 안에서 실시간으로 화면을 확인하며 작업할 수 있습니다.
+              </p>
+            )}
+          </div>
         )}
 
         {tab === "ais" && (

@@ -97,6 +97,10 @@ export class Runtime implements Operations {
       autoRefreshQuota: saved?.autoRefreshQuota ?? true,
       desktopNotifications: saved?.desktopNotifications ?? true,
       defaultFolderWrite: saved?.defaultFolderWrite ?? true,
+      autoMemory: saved?.autoMemory ?? true,
+      autoCheckpoint: saved?.autoCheckpoint ?? true,
+      securityPolicy: saved?.securityPolicy,
+      webhook: saved?.webhook,
     }
   }
   private createSession(previous?: Session) {
@@ -335,12 +339,80 @@ export class Runtime implements Operations {
       steps: Object.fromEntries(keys.map((key) => [key, initialStep()])),
     }
   }
-  send(id: string, request: string) {
+  fork_session(id: string) {
+    const source = this.store.get("sessions", id)
+    return this.store.transaction(() => {
+      const baseName = source.name === "New session" ? "새 세션" : source.name
+      const forked: Session = {
+        ...structuredClone(source),
+        id: uid(),
+        name: clean(`${baseName.slice(0, 50)} (분기)`),
+      }
+      delete forked.activeAccount
+      delete forked.cloudLinks
+      this.store.put("sessions", forked)
+      this.store.cloneEvents(source.id, forked.id)
+      this.store.put("settings", { id: "desktop", session: forked.id })
+      return forked
+    })
+  }
+  compact_session(id: string) {
+    const session = this.store.get("sessions", id)
+    const afterSeq = session.compactedBeforeSeq ?? 0
+    const all = this.store.transcript(id, afterSeq, 120)
+    if (all.length <= 4) {
+      return { compactedEvents: 0, summary: "압축할 이전 대화가 충분하지 않습니다." }
+    }
+    const toCompact = all.slice(0, -4)
+    const lines: string[] = []
+    for (const entry of toCompact) {
+      if (entry.kind === "user" && typeof entry.body.text === "string") {
+        lines.push(`- 사용자: ${entry.body.text.replace(/\s+/g, " ").slice(0, 140)}`)
+      } else if (entry.kind === "result" && typeof entry.body.text === "string") {
+        lines.push(`- AI: ${entry.body.text.replace(/\s+/g, " ").slice(0, 160)}`)
+      }
+    }
+    const prev = session.compactedSummary ? `${session.compactedSummary}\n` : ""
+    const summary = clean(redact(`${prev}${lines.join("\n")}`).slice(-4000))
+    const cutoff = toCompact.at(-1)!.seq
+    const updated: Session = {
+      ...session,
+      compactedBeforeSeq: cutoff,
+      compactedSummary: summary,
+    }
+    this.store.put("sessions", updated)
+    this.store.append(
+      { id: "compact-" + uid().slice(0, 8), session: id },
+      "compact",
+      { count: toCompact.length, summary },
+    )
+    return { compactedEvents: toCompact.length, summary }
+  }
+  send(
+    id: string,
+    request: string,
+    attachments?: import("../shared/features.ts").AttachmentRef[],
+  ) {
     check(
       typeof request === "string" && request.trim() && request.length <= 16000,
       "1~16,000자의 요청을 입력하세요.",
     )
     const prompt = clean(redact(request.trim()))
+    const safeAttachments = Array.isArray(attachments)
+      ? attachments
+          .slice(0, 4)
+          .filter((a) => a && typeof a.path === "string" && typeof a.name === "string" && typeof a.mime === "string")
+          .map((a) => ({
+            id: clean(String(a.id || uid())),
+            name: clean(a.name).slice(0, 120),
+            mime: clean(a.mime).slice(0, 60),
+            path: a.path,
+            size: Number(a.size) || 0,
+            ...(typeof a.previewDataUrl === "string" && a.previewDataUrl.startsWith("data:image/") && a.previewDataUrl.length < 300_000
+              ? { previewDataUrl: a.previewDataUrl }
+              : {}),
+          }))
+      : []
     const session = this.store.get("sessions", id)
     if (session.autoSwitch) {
       check(!this.remote && this.engine.direct, "자동 전환 연동은 데스크톱에서 실행하세요.")
@@ -357,6 +429,7 @@ export class Runtime implements Operations {
     const resource = this.store.get("resources", session.resource)
     const job = this.job(session, "chat", prompt.slice(0, 60), ["message"], { session: resource })
     job.prompt = prompt
+    if (safeAttachments.length) job.attachments = safeAttachments
     if (session.autoSwitch || session.direct) {
       const failover = this.failoverConfig()
       const pastRuns = this.store.runs(id)
@@ -410,11 +483,29 @@ export class Runtime implements Operations {
     ) {
       job.steps.message.cursor.groups = last.steps.message?.cursor?.groups
     }
-    return this.engine.start(job, "user", { text: prompt }, () => {
-      if (["새 세션", "New session"].includes(session.name))
-        session.name = prompt.replace(/\s+/g, " ").slice(0, 42)
-      this.store.put("sessions", session)
-    })
+    return this.engine.start(
+      job,
+      "user",
+      {
+        text: prompt,
+        ...(safeAttachments.length
+          ? {
+              attachments: safeAttachments.map((a) => ({
+                id: a.id,
+                name: a.name,
+                mime: a.mime,
+                size: a.size,
+                previewDataUrl: a.previewDataUrl,
+              })),
+            }
+          : {}),
+      },
+      () => {
+        if (["새 세션", "New session"].includes(session.name))
+          session.name = prompt.replace(/\s+/g, " ").slice(0, 42)
+        this.store.put("sessions", session)
+      },
+    )
   }
   start_workflow(sessionId: string, id: string, values: Values) {
     const session = this.store.get("sessions", sessionId)
@@ -458,6 +549,10 @@ export function dispatch(runtime: Runtime, method: string, args: unknown[]) {
       return runtime.rename_session(String(args[0]), String(args[1]))
     case "delete_session":
       return runtime.delete_session(String(args[0]))
+    case "fork_session":
+      return runtime.fork_session(String(args[0]))
+    case "compact_session":
+      return runtime.compact_session(String(args[0]))
     case "session":
       return runtime.session(...(args as Parameters<Operations["session"]>))
     case "configure_session":

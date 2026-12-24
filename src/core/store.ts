@@ -21,12 +21,22 @@ export interface QuotaRecord {
   identity?: string
   updatedAt: number
 }
+import type {
+  CheckpointRecord,
+  HookConfig,
+  MemoryItem,
+  ScheduleTask,
+} from "../shared/features.ts"
 type Records = {
   accounts: WebAccount
   approvals: { id: string; identity: string }
   failover: { id: "default" } & FailoverConfig
   cooldowns: CooldownRecord
   quotas: QuotaRecord
+  checkpoints: CheckpointRecord
+  hooks: HookConfig
+  memories: MemoryItem
+  schedules: ScheduleTask
   sessions: Session
   resources: Folder
   workflows: Workflow
@@ -170,7 +180,17 @@ export class Store {
   deleteSession(id: string) {
     this.db.prepare("DELETE FROM events WHERE session=?").run(id)
     this.db.prepare("DELETE FROM records WHERE kind='runs' AND json_extract(body,'$.session')=?").run(id)
+    this.db.prepare("DELETE FROM records WHERE kind='checkpoints' AND json_extract(body,'$.sessionId')=?").run(id)
     this.db.prepare("DELETE FROM records WHERE kind='sessions' AND id=?").run(id)
+  }
+  cloneEvents(fromSession: string, toSession: string) {
+    const rows = this.db
+      .prepare("SELECT run, kind, body, stamp FROM events WHERE session=? ORDER BY seq")
+      .all(fromSession) as { run: string; kind: string; body: string; stamp: number }[]
+    const insert = this.db.prepare("INSERT INTO events(session,run,kind,body,stamp) VALUES (?,?,?,?,?)")
+    for (const row of rows) {
+      insert.run(toSession, row.run, row.kind, row.body, row.stamp)
+    }
   }
   append(job: Pick<Job, "id" | "session">, kind: string, body: Entry["body"]) {
     this.db

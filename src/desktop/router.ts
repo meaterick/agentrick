@@ -62,6 +62,9 @@ import {
   type FileSnapshot,
 } from "./failover.ts"
 
+import type { FeatureManager } from "./features.ts"
+import { sendWebhookNotification } from "./remote_server.ts"
+
 const DIRECT_PROVIDERS = new Set<Provider>(["codex", "claude", "gemini", "command"])
 const INSTALLABLE_PROVIDERS = new Set<InstallableProvider>(["claude", "gemini", "command"])
 const AGENT_MODES = new Set<AgentMode>(["auto", "accept-edits", "plan", "full-auto", "chat"])
@@ -85,6 +88,7 @@ export class ProviderRouter {
   private runtime: Runtime
   private codex: Subscriptions
   private adapters: Partial<Record<Provider, ProviderAdapter>>
+  private features?: FeatureManager
   private active = new Map<string, AbortController>()
   private installing = new Map<InstallableProvider, AbortController>()
   private modelCache = new Map<Provider, { at: number; items: ModelOption[] }>()
@@ -112,6 +116,10 @@ export class ProviderRouter {
     this.runInstallCli =
       opts?.installCli ?? ((provider, signal) => installOfficialCli(provider, { signal }))
     this.onNotify = opts?.onNotify
+  }
+
+  attachFeatures(features: FeatureManager) {
+    this.features = features
   }
 
   private notify(title: string, body: string) {
@@ -185,6 +193,12 @@ export class ProviderRouter {
       input.defaultFolderWrite !== undefined
         ? Boolean(input.defaultFolderWrite)
         : (prev.defaultFolderWrite ?? true)
+    const autoMemory =
+      input.autoMemory !== undefined ? Boolean(input.autoMemory) : (prev.autoMemory ?? true)
+    const autoCheckpoint =
+      input.autoCheckpoint !== undefined ? Boolean(input.autoCheckpoint) : (prev.autoCheckpoint ?? true)
+    const securityPolicy = input.securityPolicy !== undefined ? input.securityPolicy : prev.securityPolicy
+    const webhook = input.webhook !== undefined ? input.webhook : prev.webhook
 
     const models: Partial<Record<Provider, string>> = {}
     const rawModels = input.models ?? prev.models ?? {}
@@ -212,6 +226,10 @@ export class ProviderRouter {
       autoRefreshQuota,
       desktopNotifications,
       defaultFolderWrite,
+      autoMemory,
+      autoCheckpoint,
+      ...(securityPolicy ? { securityPolicy } : {}),
+      ...(webhook ? { webhook } : {}),
     }
     this.store.put("failover", { id: "default", ...config })
     this.runtime.engine.syncAutoResume()
@@ -705,11 +723,15 @@ export class ProviderRouter {
     const folder = job.resources.session
     const workspaceRoot = folder?.root
     const requestedMode: AgentMode = config.agentMode ?? "auto"
+    const strictSandbox = config.securityPolicy?.sandboxMode === "strict"
+    const clampedMode: AgentMode = strictSandbox && requestedMode === "full-auto" ? "auto" : requestedMode
     const effectiveMode: AgentMode =
-      folder && !folder.write && (requestedMode === "auto" || requestedMode === "accept-edits" || requestedMode === "full-auto")
+      folder && !folder.write && (clampedMode === "auto" || clampedMode === "accept-edits" || clampedMode === "full-auto")
         ? "plan"
-        : requestedMode
+        : clampedMode
     const isAgentMode = effectiveMode !== "chat"
+    const allowWebSearch =
+      config.securityPolicy?.networkAccess === "deny" ? false : config.webSearch
 
     const cursor = job.steps.message.cursor
     cursor.sessions ??= {}
@@ -722,7 +744,9 @@ export class ProviderRouter {
     let lastFailedLabel = ""
     let partialText = cursor.partial ?? ""
 
-    const fullTranscript = extractTranscript(this.store.transcript(job.session, 0, 80), job.id)
+    const sessionRecord = this.store.find("sessions", job.session)
+    const compactedAfter = sessionRecord?.compactedBeforeSeq ?? 0
+    const fullTranscript = extractTranscript(this.store.transcript(job.session, compactedAfter, 80), job.id)
     const workspaceFiles = this.readWorkspaceFiles(job)
     let gitStateCache: string | undefined
     const getGitState = async () => {
@@ -732,6 +756,36 @@ export class ProviderRouter {
     }
     const beforeSnap =
       isAgentMode && workspaceRoot && folder?.write ? await snapshotWorkspaceFiles(workspaceRoot) : null
+
+    if (this.features && isAgentMode && folder?.write && config.autoCheckpoint !== false) {
+      const cp = this.features.captureCheckpoint(job.session, job.prompt || "작업 스냅샷", job.id)
+      if (cp) {
+        event("checkpoint", {
+          checkpointId: cp.id,
+          label: cp.label,
+          fileCount: cp.files.length,
+        })
+      }
+    }
+
+    if (this.features && workspaceRoot) {
+      const beforeHooks = await this.features.runHooks("before_send", workspaceRoot, {
+        AGENTRICK_SESSION: job.session,
+      })
+      for (const hr of beforeHooks) {
+        event("hook", { ...hr })
+      }
+    }
+
+    const attachmentNote =
+      job.attachments && job.attachments.length > 0
+        ? `\n\n[첨부 이미지 — 직접 읽고 참고하세요]\n${job.attachments.map((a) => `- ${a.name}: ${a.path}`).join("\n")}`
+        : ""
+    const promptWithAttachments = (job.prompt ?? "") + attachmentNote
+    const memoryContext = this.features ? this.features.formatMemoriesContext(folder?.id) : ""
+    const compactedPrefix = sessionRecord?.compactedSummary
+      ? `<compacted_history>\n${sessionRecord.compactedSummary}\n</compacted_history>\n\n`
+      : ""
 
     for (const account of accounts) {
       signal.throwIfAborted()
@@ -796,7 +850,7 @@ export class ProviderRouter {
 
         const handoff = buildHandoffPrompt({
           mode,
-          prompt: job.prompt!,
+          prompt: promptWithAttachments,
           transcript: mode === "delta" ? deltaTurns : fullTranscript,
           partial: partialText || undefined,
           fromLabel:
@@ -809,6 +863,15 @@ export class ProviderRouter {
           workspaceState,
           cap: isAgentMode ? AGENT_RESEED_HISTORY_CAP : RESEED_HISTORY_CAP,
         })
+
+        // Keep 0-overhead 1:1 parity on normal follow-up turns; inject cross-AI memory & compacted prefix only on fresh/reseed turns when present.
+        const shouldAttachMemory =
+          !!memoryContext && (mode === "reseed" || switchingFromOther || fullTranscript.length === 0)
+        const shouldAttachCompacted = !!compactedPrefix && (mode === "reseed" || !useNativeResume)
+        const finalPrompt =
+          (shouldAttachMemory ? `${memoryContext}\n\n` : "") +
+          (shouldAttachCompacted ? compactedPrefix : "") +
+          handoff.text
 
         const fromLabel =
           lastFailedLabel ||
@@ -837,6 +900,20 @@ export class ProviderRouter {
             "Agentrick · AI 계정 자동 전환",
             `${fromLabel} → ${label}로 자동 전환해 작업을 계속합니다.`,
           )
+          if (config.webhook?.notifyOnFailover) {
+            void sendWebhookNotification(
+              config.webhook,
+              "Agentrick · AI 자동 전환",
+              `${fromLabel} → ${label}로 작업을 자동 인계했습니다.`,
+            ).catch(() => {})
+          }
+          if (this.features && workspaceRoot) {
+            const failHooks = await this.features.runHooks("on_failover", workspaceRoot, {
+              AGENTRICK_FROM: fromLabel,
+              AGENTRICK_TO: label,
+            })
+            for (const hr of failHooks) event("hook", { ...hr })
+          }
         }
 
         const sessionModel = this.store.find("sessions", job.session)?.models?.[account.provider]
@@ -857,12 +934,12 @@ export class ProviderRouter {
         try {
           const result = await adapter.turn({
             account,
-            prompt: handoff.text,
+            prompt: finalPrompt,
             cwd: isAgentMode ? workspaceRoot : undefined,
             agentMode: effectiveMode,
             effort: config.effort,
             model: selectedModel,
-            webSearch: config.webSearch,
+            webSearch: allowWebSearch,
             inheritHostConfig: config.inheritHostConfig,
             sessionId: useNativeResume ? savedSession!.id : undefined,
             expectedIdentity: useNativeResume ? savedSession!.identity : undefined,
@@ -944,8 +1021,10 @@ export class ProviderRouter {
             this.store.put("sessions", session)
           }
 
+          let editedFilesCount = 0
           if (beforeSnap && workspaceRoot) {
             const changes = await diffWorkspaceSnapshots(workspaceRoot, beforeSnap)
+            editedFilesCount = changes.length
             for (const change of changes) {
               event("file", {
                 path: change.path,
@@ -956,6 +1035,29 @@ export class ProviderRouter {
                 accountName: account.name,
               })
             }
+          }
+
+          if (this.features && workspaceRoot) {
+            if (editedFilesCount > 0) {
+              const editHooks = await this.features.runHooks("after_edit", workspaceRoot, {
+                AGENTRICK_SESSION: job.session,
+                AGENTRICK_PROVIDER: account.provider,
+              })
+              for (const hr of editHooks) event("hook", { ...hr })
+            }
+            const turnHooks = await this.features.runHooks("after_turn", workspaceRoot, {
+              AGENTRICK_SESSION: job.session,
+              AGENTRICK_PROVIDER: account.provider,
+            })
+            for (const hr of turnHooks) event("hook", { ...hr })
+          }
+
+          if (config.webhook?.notifyOnComplete) {
+            void sendWebhookNotification(
+              config.webhook,
+              `Agentrick · ${providers[account.provider].name} 작업 완료`,
+              `${(job.prompt || "").slice(0, 120)}${editedFilesCount > 0 ? `\n변경 파일 ${editedFilesCount}개` : ""}`,
+            ).catch(() => {})
           }
 
           event("profile", {

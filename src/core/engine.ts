@@ -23,6 +23,7 @@ export type Job = Omit<Run, "resources" | "steps"> & {
   session: string
   resources: Record<string, Folder>
   files: string[]
+  attachments?: import("../shared/features.ts").AttachmentRef[]
   graph?: Graph
   prompt?: string
   previous?: string[]

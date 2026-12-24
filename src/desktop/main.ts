@@ -22,6 +22,10 @@ import { directory } from "../core/files.ts"
 import { parseGraph, validate } from "../shared/graph.ts"
 import { check, errorText } from "../shared/safety.ts"
 import { checkLatest, download, type Release } from "./updates.ts"
+import { FeatureManager } from "./features.ts"
+import { SchedulerManager } from "./scheduler.ts"
+import { RemoteServerManager, sendWebhookNotification } from "./remote_server.ts"
+import type { DoctorCheck, HookConfig, ScheduleTask, WebhookConfig } from "../shared/features.ts"
 
 const { values } = parseArgs({
   args: process.argv.slice(1),
@@ -40,6 +44,9 @@ let runtime: Runtime | undefined
 let cloud: CloudProfiles
 let subscriptions: Subscriptions
 let router: ProviderRouter
+let features: FeatureManager
+let scheduler: SchedulerManager
+let remoteServer: RemoteServerManager
 let update: Release | undefined
 let installing = false
 let exiting = false
@@ -194,6 +201,136 @@ async function request(local: Runtime, method: string, args: unknown[]) {
       return cloud.openTask(String(args[0]), String(args[1]))
     case "cloud_prepare":
       return cloud.prepare(String(args[0]), String(args[1]), args[2] as string)
+    case "save_attachment":
+      return features.saveAttachment(
+        String(args[0]),
+        String(args[1]),
+        String(args[2]),
+        String(args[3]),
+      )
+    case "list_checkpoints":
+      return features.listCheckpoints(String(args[0]))
+    case "rewind_checkpoint":
+      return features.rewindCheckpoint(String(args[0]), String(args[1]))
+    case "git_revert_file":
+      return features.gitRevertFile(String(args[0]), String(args[1]))
+    case "git_commit":
+      return features.gitCommit(
+        String(args[0]),
+        String(args[1]),
+        Array.isArray(args[2]) ? args[2].map(String) : undefined,
+      )
+    case "git_create_branch":
+      return features.gitCreateBranch(String(args[0]), String(args[1]))
+    case "git_open_pr": {
+      const res = await features.gitOpenPr(String(args[0]))
+      if (res.url) {
+        check(new URL(res.url).protocol === "https:", "안전한 HTTPS 주소만 열 수 있습니다.")
+        await shell.openExternal(res.url)
+      }
+      return res
+    }
+    case "worktree_list":
+      return features.worktreeList(String(args[0]))
+    case "worktree_create":
+      return features.worktreeCreate(
+        String(args[0]),
+        typeof args[1] === "string" ? args[1] : undefined,
+      )
+    case "worktree_merge":
+      return features.worktreeMerge(String(args[0]), String(args[1]))
+    case "worktree_remove":
+      return features.worktreeRemove(String(args[0]), String(args[1]))
+    case "fanout_run":
+      return features.fanoutRun(
+        String(args[0]),
+        String(args[1]),
+        Array.isArray(args[2]) ? (args[2] as Provider[]) : [],
+        args[3] === true,
+      )
+    case "skills_list":
+      return features.listSkills(String(args[0]))
+    case "skill_save":
+      return features.saveSkill(
+        String(args[0]),
+        args[1] === "workspace" ? "workspace" : "global",
+        String(args[2]),
+        String(args[3] ?? ""),
+        String(args[4]),
+      )
+    case "skill_delete":
+      return features.deleteSkill(String(args[0]), String(args[1]))
+    case "rules_read":
+      return features.readRules(String(args[0]))
+    case "rules_save":
+      return features.saveRules(
+        String(args[0]),
+        String(args[1] ?? ""),
+        Array.isArray(args[2]) ? args[2].map(String) : [],
+      )
+    case "mcp_list":
+      return features.listMcpServers(String(args[0]))
+    case "mcp_save":
+      return features.saveMcpServer(
+        String(args[0]),
+        args[1] as { name: string; transport: "stdio" | "http"; command?: string; args?: string[]; url?: string },
+      )
+    case "mcp_delete":
+      return features.deleteMcpServer(String(args[0]), String(args[1]))
+    case "memories_list":
+      return features.listMemories(typeof args[0] === "string" ? args[0] : undefined)
+    case "memory_save":
+      return features.saveMemory(
+        args[0] as {
+          id?: string
+          scope: "global" | "workspace"
+          resourceId?: string
+          title: string
+          content: string
+          pinned?: boolean
+        },
+      )
+    case "memory_delete":
+      return features.deleteMemory(String(args[0]))
+    case "hooks_list":
+      return features.listHooks()
+    case "hook_save":
+      return features.saveHook(args[0] as Omit<HookConfig, "id"> & { id?: string })
+    case "hook_delete":
+      return features.deleteHook(String(args[0]))
+    case "terminal_run":
+      return features.runTerminalCommand(String(args[0]), String(args[1]))
+    case "schedules_list":
+      return scheduler.list()
+    case "schedule_save":
+      return scheduler.save(args[0] as Omit<ScheduleTask, "id" | "createdAt"> & { id?: string })
+    case "schedule_delete":
+      return scheduler.delete(String(args[0]))
+    case "schedule_run_now":
+      return scheduler.runNow(String(args[0]))
+    case "run_doctor":
+      return features.runDoctor(typeof args[0] === "string" ? args[0] : undefined)
+    case "doctor_fix":
+      return features.doctorFix(
+        args[0] as NonNullable<DoctorCheck["fixAction"]>,
+        typeof args[1] === "string" ? args[1] : undefined,
+      )
+    case "usage_stats":
+      return features.getUsageStats()
+    case "remote_server": {
+      const action = String(args[0])
+      const opts = args[1] as { host?: "127.0.0.1" | "0.0.0.0"; port?: number } | undefined
+      if (action === "start") return remoteServer.start(opts)
+      if (action === "stop") return remoteServer.stop()
+      if (action === "rotate") return remoteServer.rotateToken()
+      return remoteServer.status()
+    }
+    case "webhook_test":
+      return sendWebhookNotification(
+        args[0] as WebhookConfig,
+        "Agentrick · 연결 테스트",
+        "메신저 알림 Webhook이 정상적으로 연결되었습니다.",
+      )
     case "version":
       return app.getVersion()
     case "check_update": {
@@ -277,6 +414,17 @@ async function openWindow() {
       return answer.response === 1
     },
   })
+  features = new FeatureManager(runtime, router)
+  router.attachFeatures(features)
+  scheduler = new SchedulerManager(runtime, (title, body) => {
+    notifyDesktop(title, body)
+    const wh = router.getFailover().webhook
+    if (wh?.notifyOnSchedule) {
+      void sendWebhookNotification(wh, title, body).catch(() => {})
+    }
+  })
+  scheduler.start()
+  remoteServer = new RemoteServerManager(runtime)
   runtime.engine.direct = router.direct
   runtime.engine.onAutoResume = () => {
     notifyDesktop("Agentrick · 작업 자동 재개", "한도 갱신 시각이 되어 대기 중이던 AI 작업을 자동으로 재개했습니다.")
@@ -307,7 +455,13 @@ async function openWindow() {
       return answer.response === 1
     },
   })
-  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => {
+    if (permission === "media" && window && !window.isDestroyed() && contents === window.webContents) {
+      callback(true)
+      return
+    }
+    callback(false)
+  })
   window = new BrowserWindow({
     width: 1320,
     height: 870,
@@ -315,10 +469,10 @@ async function openWindow() {
     minHeight: 650,
     show: false,
     title: "Agentrick",
-    backgroundColor: "#191a1b",
+    backgroundColor: "#1b1b1a",
     icon: path.join(__dirname, "icon.png"),
     titleBarStyle: "hidden",
-    titleBarOverlay: { color: "#191a1b", symbolColor: "#e9e9e3", height: 44 },
+    titleBarOverlay: { color: "#1b1b1a", symbolColor: "#ecebe4", height: 44 },
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       sandbox: true,
@@ -371,6 +525,8 @@ else {
     if (!runtime || exiting) return
     event.preventDefault()
     exiting = true
+    scheduler?.close()
+    remoteServer?.close()
     router?.close()
     void runtime.close().finally(() => app.quit())
   })

@@ -157,6 +157,10 @@ export interface FailoverConfig {
   autoRefreshQuota?: boolean
   desktopNotifications?: boolean
   defaultFolderWrite?: boolean
+  autoMemory?: boolean
+  autoCheckpoint?: boolean
+  securityPolicy?: import("./features.ts").SecurityPolicy
+  webhook?: import("./features.ts").WebhookConfig
 }
 export interface QuickConnectResult {
   account: WebAccount

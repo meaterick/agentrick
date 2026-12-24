@@ -1,7 +1,7 @@
 {
   "name": "agentrick",
   "productName": "Agentrick",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Agentrick desktop sessions and workflow editor",
   "author": "meaterick",
   "private": true,
@@ -48,6 +48,23 @@
       "oneClick": true,
       "perMachine": false,
       "createDesktopShortcut": true
+    },
+    "mac": {
+      "icon": "dist/icon.png",
+      "category": "public.app-category.developer-tools",
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "artifactName": "Agentrick-${version}-${arch}.${ext}"
+    },
+    "linux": {
+      "icon": "dist/icon.png",
+      "category": "Development",
+      "target": [
+        "AppImage"
+      ],
+      "artifactName": "Agentrick-${version}-${arch}.${ext}"
     }
   },
   "devDependencies": {

@@ -4,6 +4,9 @@ import {
   Check,
   ChevronRight,
   FolderOpen,
+  GitFork,
+  ImagePlus,
+  Minimize2,
   Paperclip,
   Plus,
   Shield,
@@ -91,20 +94,26 @@ export function PlusMenuPopover({
   agentMode,
   busy,
   onSelectMode,
+  onAttachImage,
   onOpenFiles,
   onShowFolder,
   onToggleSlash,
   onRunWorkflow,
+  onForkSession,
+  onCompactSession,
   onClose,
 }: {
   canWrite: boolean
   agentMode: AgentMode
   busy: boolean
   onSelectMode: (mode: AgentMode) => void
+  onAttachImage: () => void
   onOpenFiles: () => void
   onShowFolder: () => void
   onToggleSlash: () => void
   onRunWorkflow: () => void
+  onForkSession: () => void
+  onCompactSession: () => void
   onClose: () => void
 }) {
   const [modesOpen, setModesOpen] = useState(false)
@@ -112,6 +121,18 @@ export function PlusMenuPopover({
 
   return (
     <div className="floating-menu plus-menu" role="menu" aria-label="작업 메뉴">
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => {
+          onClose()
+          onAttachImage()
+        }}
+      >
+        <ImagePlus size={15} />
+        <span className="menu-label">이미지 · 스크린샷 첨부</span>
+        <kbd>Ctrl+V</kbd>
+      </button>
       <button
         type="button"
         role="menuitem"
@@ -143,7 +164,7 @@ export function PlusMenuPopover({
         }}
       >
         <Slash size={15} />
-        <span className="menu-label">슬래시 명령어</span>
+        <span className="menu-label">슬래시 명령어 · 스킬</span>
         <kbd>/</kbd>
       </button>
       <button
@@ -157,6 +178,29 @@ export function PlusMenuPopover({
       >
         <Workflow size={15} />
         <span className="menu-label">워크플로 실행</span>
+      </button>
+      <div className="menu-divider" />
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => {
+          onClose()
+          onForkSession()
+        }}
+      >
+        <GitFork size={15} />
+        <span className="menu-label">현재 세션 분기 (Fork)</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => {
+          onClose()
+          onCompactSession()
+        }}
+      >
+        <Minimize2 size={15} />
+        <span className="menu-label">이전 대화 압축 (/compact)</span>
       </button>
       <div className="menu-divider" />
       <button

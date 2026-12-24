@@ -9,8 +9,10 @@ import {
   FolderOpen,
   FolderPlus,
   Moon,
+  Puzzle,
   RefreshCw,
   Search,
+  Shield,
   Sliders,
   Sparkles,
   Sun,
@@ -28,6 +30,7 @@ import {
 import type { Overview, Preferences, Session, Update, Values, Workflow } from "../shared/model.ts"
 import { catalog } from "../shared/profiles.ts"
 import { call, ErrorLine, IconButton, message, Modal, ToggleSwitch, type Panel } from "./common.tsx"
+import { CustomizationsTab, SecurityRemoteTab } from "./settings_advanced.tsx"
 
 const available = Object.entries(catalog).filter(([, item]) => !item.reason)
 
@@ -130,7 +133,7 @@ export function ProfileOrder({
   )
 }
 
-type SettingsTab = "automation" | "agent" | "folders" | "general"
+type SettingsTab = "automation" | "agent" | "folders" | "customizations" | "security" | "general"
 
 const titles: Record<Panel, string> = {
   profiles: "실행 프로필",
@@ -141,6 +144,9 @@ const titles: Record<Panel, string> = {
   submit: "Codex Cloud",
   updates: "앱 업데이트",
   run: "워크플로 실행",
+  agents: "병렬 에이전트 뷰",
+  schedules: "예약 작업",
+  doctor: "자가 진단 · 통계",
 }
 
 interface SettingsProps {
@@ -297,6 +303,32 @@ export function Settings({
               <span>
                 작업 폴더 관리
                 <small>승인 폴더 {overview.resources.length}개</small>
+              </span>
+            </button>
+            <button
+              className={tab === "customizations" ? "chosen" : ""}
+              onClick={() => {
+                setTab("customizations")
+                setError("")
+              }}
+            >
+              <Puzzle />
+              <span>
+                확장 · 규칙 · MCP
+                <small>스킬·메모리·훅</small>
+              </span>
+            </button>
+            <button
+              className={tab === "security" ? "chosen" : ""}
+              onClick={() => {
+                setTab("security")
+                setError("")
+              }}
+            >
+              <Shield />
+              <span>
+                보안 · 원격 · 알림
+                <small>샌드박스·모바일·웹훅</small>
               </span>
             </button>
             <button
@@ -612,6 +644,23 @@ export function Settings({
                   })}
                 </div>
               </>
+            )}
+
+            {tab === "customizations" && (
+              <CustomizationsTab
+                session={session}
+                config={config}
+                onSaveConfig={saveAutoConfig}
+                onNotice={setSavedNotice}
+              />
+            )}
+
+            {tab === "security" && (
+              <SecurityRemoteTab
+                config={config}
+                onSaveConfig={saveAutoConfig}
+                onNotice={setSavedNotice}
+              />
             )}
 
             {tab === "general" && (

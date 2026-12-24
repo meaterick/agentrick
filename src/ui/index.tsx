@@ -1,9 +1,19 @@
 import { createRoot } from "react-dom/client"
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react"
 import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from "react"
+import {
+  Activity,
   ArrowRight,
   ArrowRightLeft,
   ArrowUp,
+  CalendarClock,
   ChevronDown,
   ChevronRight,
   Cloud,
@@ -12,10 +22,14 @@ import {
   ExternalLink,
   FileText,
   Folder,
+  GitBranch,
   History,
   Layers,
   Link2,
+  ListPlus,
   MessageSquare,
+  Mic,
+  MicOff,
   Moon,
   PanelLeft,
   PanelRight,
@@ -32,6 +46,7 @@ import {
   Trash2,
   Workflow,
   X,
+  Zap,
 } from "lucide-react"
 import {
   active,
@@ -53,6 +68,7 @@ import {
   type Provider,
   type ReasoningEffort,
 } from "../shared/cloud.ts"
+import type { AttachmentRef, SkillItem } from "../shared/features.ts"
 import {
   AGENT_MODE_LIST,
   ALL_PROVIDERS,
@@ -62,6 +78,7 @@ import {
   PlusMenuPopover,
   displayModelLabel,
 } from "./composer.tsx"
+import { AgentViewModal, DoctorUsageModal, SchedulesModal } from "./panels.tsx"
 import { Settings } from "./settings.tsx"
 import { ConversationLog, RunHistory } from "./conversation.tsx"
 import { WorkspacePane } from "./workspace.tsx"
@@ -72,6 +89,18 @@ import "./styles.css"
 import "./session.css"
 
 type OpenMenu = "plus" | "ai" | "model" | null
+type QueuedPrompt = { id: string; text: string; attachments?: AttachmentRef[] }
+
+interface SpeechRecognitionLike {
+  lang: string
+  interimResults: boolean
+  maxAlternatives: number
+  onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null
+  onerror: (() => void) | null
+  onend: (() => void) | null
+  start: () => void
+  stop: () => void
+}
 
 function formatCountdown(resumeAt: number, nowSec: number) {
   const diff = Math.max(0, Math.ceil(resumeAt - nowSec))
@@ -111,6 +140,15 @@ function groupSessionsByDate(sessions: Session[]): { label: string; items: Sessi
   return Array.from(groups, ([label, items]) => ({ label, items }))
 }
 
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ""))
+    reader.onerror = () => reject(new Error("이미지 파일을 읽지 못했습니다."))
+    reader.readAsDataURL(file)
+  })
+}
+
 function App() {
   const [overview, setOverview] = useState<Overview>()
   const [conversation, setConversation] = useState<Conversation>()
@@ -131,8 +169,14 @@ function App() {
   const [runId, setRunId] = useState<string>()
   const [query, setQuery] = useState("")
   const [error, setError] = useState("")
+  const [notice, setNotice] = useState("")
   const [sending, setSending] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [attachmentsBySession, setAttachmentsBySession] = useState<Record<string, AttachmentRef[]>>({})
+  const [queueBySession, setQueueBySession] = useState<Record<string, QueuedPrompt[]>>({})
+  const [dragOver, setDragOver] = useState(false)
+  const [listening, setListening] = useState(false)
+  const [skills, setSkills] = useState<SkillItem[]>([])
   const [pool, setPool] = useState<AccountStatus[]>([])
   const [providerModels, setProviderModels] = useState<Partial<Record<Provider, ModelOption[]>>>({})
   const [renamingId, setRenamingId] = useState<string>()
@@ -141,10 +185,15 @@ function App() {
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
   const search = useRef<HTMLInputElement>(null)
   const prompt = useRef<HTMLTextAreaElement>(null)
+  const imageInputRef = useRef<HTMLInputElement>(null)
   const composerAreaRef = useRef<HTMLDivElement>(null)
+  const speechRef = useRef<SpeechRecognitionLike | null>(null)
   const syncedOnStart = useRef(false)
   const fetchedProvidersRef = useRef<Set<Provider>>(new Set())
+  const prevBusyRef = useRef(false)
+  const steerPendingRef = useRef<Record<string, boolean>>({})
   const [revision, setRevision] = useState(0)
+
   const sessionId = overview?.selected
   const session = overview?.sessions.find((s) => s.id === sessionId)
   const autoSwitch = !!session?.autoSwitch
@@ -172,8 +221,17 @@ function App() {
   const paused = runs.find((r) => r.state === "paused" || r.state === "waiting")
   const busy = !!running || sending
   const text = sessionId ? (drafts[sessionId] ?? "") : ""
+  const attachments = sessionId ? (attachmentsBySession[sessionId] ?? []) : []
+  const queued = sessionId ? (queueBySession[sessionId] ?? []) : []
   const cursor = useRef(0)
   const recall = useRef(0)
+
+  const showToast = useCallback((msg: string) => {
+    setNotice(msg)
+    window.setTimeout(() => {
+      setNotice((curr) => (curr === msg ? "" : curr))
+    }, 3200)
+  }, [])
 
   const applyTheme = useCallback((nextDark: boolean) => {
     localStorage.setItem("terminal-theme", nextDark ? "dark" : "light")
@@ -220,6 +278,14 @@ function App() {
       setVersion(await call("version"))
     })
   }, [refresh, attempt])
+
+  // Load workspace + global skills for `/` slash invocation
+  useEffect(() => {
+    if (!sessionId || overview?.remote) return
+    void call("skills_list", sessionId)
+      .then(setSkills)
+      .catch(() => setSkills([]))
+  }, [sessionId, session?.resource, overview?.remote, panel])
 
   // Background startup auto-detect & sync (non-blocking, skips offline remote mode and respects setting).
   useEffect(() => {
@@ -408,11 +474,193 @@ function App() {
     setRevision((v) => v + 1)
     void attempt(refresh)
   }
-  const commands: Record<string, [string, () => void]> = {
+
+  const sendPayload = useCallback(
+    (targetSessionId: string, bodyText: string, bodyAttachments?: AttachmentRef[]) => {
+      setSending(true)
+      setHelp(false)
+      setOpenMenu(null)
+      void attempt(async () => {
+        try {
+          if (web && account) {
+            await call("cloud_prepare", targetSessionId, account.id, bodyText)
+            await refresh()
+          } else {
+            const id = await call(
+              "send",
+              targetSessionId,
+              bodyText,
+              bodyAttachments?.length ? bodyAttachments : undefined,
+            )
+            started(id)
+          }
+        } finally {
+          setSending(false)
+        }
+      })
+    },
+    [attempt, web, account, refresh],
+  )
+
+  // Auto-dequeue next queued prompt right after the active turn completes (or steer cancel completes).
+  useEffect(() => {
+    const justFinished = prevBusyRef.current && !busy
+    prevBusyRef.current = busy
+    if (!justFinished || !sessionId || !loaded || confirmWrite) return
+    const pending = queueBySession[sessionId]
+    if (!pending?.length) return
+    const lastRun = runs[0]
+    const shouldDispatch =
+      lastRun?.state === "complete" ||
+      (lastRun?.state === "cancelled" && !!steerPendingRef.current[sessionId])
+    steerPendingRef.current[sessionId] = false
+    if (!shouldDispatch) return
+    const [nextItem, ...rest] = pending
+    setQueueBySession((old) => ({ ...old, [sessionId]: rest }))
+    sendPayload(sessionId, nextItem.text, nextItem.attachments)
+  }, [busy, sessionId, loaded, confirmWrite, queueBySession, runs, sendPayload])
+
+  const attachImageFiles = useCallback(
+    (fileList: File[] | FileList) => {
+      if (!sessionId) return
+      const filesArr = Array.from(fileList).filter((f) => f.type.startsWith("image/"))
+      if (!filesArr.length) return
+      void attempt(async () => {
+        const added: AttachmentRef[] = []
+        for (const file of filesArr.slice(0, 4)) {
+          const dataUrl = await readFileAsDataUrl(file)
+          const saved = await call("save_attachment", sessionId, file.name || "screenshot.png", file.type, dataUrl)
+          added.push(saved)
+        }
+        setAttachmentsBySession((old) => ({
+          ...old,
+          [sessionId]: [...(old[sessionId] ?? []), ...added].slice(0, 4),
+        }))
+        showToast(`이미지 ${added.length}개를 첨부했습니다.`)
+      })
+    },
+    [sessionId, attempt, showToast],
+  )
+
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = event.clipboardData?.items
+    if (!items) return
+    const imageFiles: File[] = []
+    for (const item of Array.from(items)) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile()
+        if (f) imageFiles.push(f)
+      }
+    }
+    if (imageFiles.length) {
+      event.preventDefault()
+      attachImageFiles(imageFiles)
+    }
+  }
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    setDragOver(false)
+    if (event.dataTransfer?.files?.length) {
+      attachImageFiles(event.dataTransfer.files)
+    }
+  }
+
+  const toggleVoice = () => {
+    if (listening) {
+      speechRef.current?.stop()
+      setListening(false)
+      return
+    }
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionLike
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike
+    }
+    const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition
+    if (!Ctor) {
+      showToast("이 환경에서는 브라우저 음성 인식을 지원하지 않습니다.")
+      return
+    }
+    const rec = new Ctor()
+    rec.lang = "ko-KR"
+    rec.interimResults = false
+    rec.maxAlternatives = 1
+    rec.onresult = (ev) => {
+      const spoken = ev.results?.[0]?.[0]?.transcript?.trim()
+      if (spoken) {
+        updateText(text ? `${text} ${spoken}` : spoken)
+      }
+    }
+    rec.onerror = () => setListening(false)
+    rec.onend = () => setListening(false)
+    speechRef.current = rec
+    setListening(true)
+    try {
+      rec.start()
+    } catch {
+      setListening(false)
+    }
+  }
+
+  const handleFork = () => {
+    if (!sessionId) return
+    void attempt(async () => {
+      await call("fork_session", sessionId)
+      await refresh()
+      showToast("현재 세션을 분기(Fork)했습니다.")
+    })
+  }
+
+  const handleCompact = () => {
+    if (!sessionId) return
+    void attempt(async () => {
+      const res = await call("compact_session", sessionId)
+      await refresh()
+      showToast(
+        res.compactedEvents > 0
+          ? `이전 메시지 ${res.compactedEvents}개를 압축했습니다.`
+          : res.summary,
+      )
+    })
+  }
+
+  const handleRewind = (checkpointId: string) => {
+    if (!sessionId || busy) return
+    void attempt(async () => {
+      const res = await call("rewind_checkpoint", sessionId, checkpointId)
+      await refresh()
+      showToast(`체크포인트로 복원됨 (복원 ${res.restored}개 / 신규 정리 ${res.removed}개)`)
+    })
+  }
+
+  const baseCommands: Record<string, [string, () => void]> = {
     "/login": ["계정 연결", () => openAccounts()],
     "/auto": ["통합 자동 전환 및 4대 AI 원클릭 허브", () => openAccounts("auto")],
-    "/settings": ["환경 설정 (자동화·실행 모드·모델·폴더)", () => setPanel("settings")],
+    "/settings": ["환경 설정 (자동화·실행 모드·확장·보안·원격)", () => setPanel("settings")],
     "/mode": ["에이전트 실행 모드 · 권한 설정", () => setOpenMenu("plus")],
+    "/agents": ["병렬 에이전트 뷰 · 동시 비교 (Fan-out) · Worktree", () => setPanel("agents")],
+    "/worktree": [
+      "현재 Git 저장소에 격리 Worktree 세션 생성",
+      () => {
+        if (!sessionId) return
+        void attempt(async () => {
+          const res = await call("worktree_create", sessionId)
+          await refresh()
+          showToast(`Worktree 생성: ${res.worktree.branch}`)
+        })
+      },
+    ],
+    "/fork": ["현재 세션 분기(Fork)", handleFork],
+    "/compact": ["이전 대화 컨텍스트 압축", handleCompact],
+    "/schedule": ["예약 작업 · Cron 스케줄러", () => setPanel("schedules")],
+    "/doctor": ["시스템 자가 진단 (Doctor) · 사용량 대시보드", () => setPanel("doctor")],
+    "/remember": [
+      "교차 AI 장기 메모리에 규칙·선호 저장 (/remember 내용)",
+      () => {
+        updateText("/remember ")
+        prompt.current?.focus()
+      },
+    ],
     "/connect": ["Claude / Antigravity 원격 제어(Connect) · MCP", () => openAccounts("auto")],
     "/terminal": [
       "현재 프로젝트에서 네이티브 CLI 터미널 열기",
@@ -445,7 +693,7 @@ function App() {
     ],
     "/help": ["사용 가능한 명령어", () => setHelp(true)],
     "/workspace": [
-      "작업 공간 (파일 탐색·변경 Diff·AI 전환)",
+      "작업 공간 (파일·Diff·터미널·프리뷰·AI)",
       () => {
         setWorkspaceOpen((old) => {
           const next = !old
@@ -456,39 +704,78 @@ function App() {
     ],
     "/workflow": ["로컬 워크플로 편집기", () => setEditor(true)],
   }
+
+  const commands: Record<string, [string, () => void]> = { ...baseCommands }
+  for (const sk of skills) {
+    commands[`/skill:${sk.name}`] = [
+      sk.description || "사용자 정의 스킬 실행",
+      () => {
+        updateText(`[스킬: ${sk.name}]\n${sk.content}\n\n요청: `)
+        prompt.current?.focus()
+      },
+    ]
+  }
+
   const options =
-    help || /^\/[a-z]*$/.test(text) ? Object.keys(commands).filter((cmd) => help || cmd.startsWith(text)) : []
+    help || /^\/[a-z0-9:_-]*$/i.test(text)
+      ? Object.keys(commands).filter((cmd) => help || cmd.toLowerCase().startsWith(text.toLowerCase()))
+      : []
+
   function executeCommand(value: string) {
     updateText("")
     setHelp(false)
     prompt.current?.focus()
     commands[value][1]()
   }
+
+  function enqueueCurrent() {
+    if (!sessionId || !text.trim()) return
+    const item: QueuedPrompt = {
+      id: crypto.randomUUID(),
+      text: text.trim(),
+      attachments: attachments.length ? [...attachments] : undefined,
+    }
+    setQueueBySession((old) => ({ ...old, [sessionId]: [...(old[sessionId] ?? []), item] }))
+    updateText("")
+    setAttachmentsBySession((old) => ({ ...old, [sessionId]: [] }))
+    showToast("대기열에 추가되었습니다. 현재 작업이 끝나면 자동 실행됩니다.")
+  }
+
   function send() {
-    if (!text.trim() || !sessionId || busy || !loaded || confirmWrite) return
-    if (Object.hasOwn(commands, text.trim())) {
-      executeCommand(text.trim())
+    if (!text.trim() || !sessionId || !loaded || confirmWrite) return
+    const trimmed = text.trim()
+    if (trimmed.startsWith("/remember ")) {
+      const memText = trimmed.slice("/remember ".length).trim()
+      if (memText && session) {
+        updateText("")
+        void attempt(async () => {
+          await call("memory_save", {
+            scope: "workspace",
+            resourceId: session.resource,
+            title: memText.slice(0, 32),
+            content: memText,
+          })
+          showToast("교차 AI 메모리에 저장했습니다.")
+        })
+        return
+      }
+    }
+    if (Object.hasOwn(commands, trimmed)) {
+      executeCommand(trimmed)
       return
     }
-    setSending(true)
-    setHelp(false)
-    setOpenMenu(null)
-    void attempt(async () => {
-      try {
-        if (web && account) {
-          await call("cloud_prepare", sessionId, account.id, text)
-          updateText("")
-          await refresh()
-        } else {
-          const id = await call("send", sessionId, text)
-          updateText("")
-          started(id)
-        }
-      } finally {
-        setSending(false)
-      }
-    })
+    if (busy) {
+      enqueueCurrent()
+      return
+    }
+    const currentAttachments = attachments.length ? [...attachments] : undefined
+    updateText("")
+    if (currentAttachments) {
+      setAttachmentsBySession((old) => ({ ...old, [sessionId]: [] }))
+    }
+    sendPayload(sessionId, trimmed, currentAttachments)
   }
+
   function onInput(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
     if (options.length && !event.shiftKey) {
@@ -664,6 +951,11 @@ function App() {
     updateText(`${prefix}${token} `)
     prompt.current?.focus()
   }
+  const insertPromptSnippet = (snippet: string) => {
+    const prefix = text && !/\n$/.test(text) ? `${text}\n` : text
+    updateText(`${prefix}${snippet}`)
+    prompt.current?.focus()
+  }
   const selectExample = async () => {
     const nextProfile = { ...session.profiles, order: ["mock-a", "mock-shared", "mock-b"] }
     const filename = `note-${crypto.randomUUID().slice(0, 6)}.txt`
@@ -715,6 +1007,18 @@ function App() {
         (dark && !editor ? " night" : "")
       }
     >
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        multiple
+        hidden
+        onChange={(e) => {
+          if (e.target.files?.length) attachImageFiles(e.target.files)
+          e.target.value = ""
+        }}
+      />
+
       <div className="titlebar">
         <div className="titlebar-left">
           <IconButton icon={PanelLeft} title="사이드바 전환" click={() => setExpanded(!expanded)} />
@@ -750,6 +1054,12 @@ function App() {
           ) : (
             <>
               <b>{sessionName}</b>
+              {session.worktreeBranch && (
+                <span className="crumb-branch" title="격리 Git Worktree 브랜치">
+                  <GitBranch size={12} />
+                  {session.worktreeBranch}
+                </span>
+              )}
               {!busy && (
                 <IconButton
                   icon={Pencil}
@@ -765,6 +1075,16 @@ function App() {
           )}
         </div>
         <div className="bar-actions">
+          {!editor && (
+            <button
+              className={panel === "agents" ? "selected" : ""}
+              title="병렬 에이전트 뷰 · 동시 비교(Fan-out) · Worktree"
+              onClick={() => setPanel("agents")}
+            >
+              <Layers size={15} />
+              에이전트
+            </button>
+          )}
           {!editor && (
             <button
               className={workspaceOpen ? "selected" : ""}
@@ -876,6 +1196,8 @@ function App() {
                             <span className="session-row-meta" aria-hidden="true">
                               {isRunningThis ? (
                                 <i className="pulse" />
+                              ) : item.worktreeBranch ? (
+                                <GitBranch size={12} />
                               ) : item.autoSwitch ? (
                                 <Cloud size={13} />
                               ) : itemAccount ? (
@@ -915,6 +1237,26 @@ function App() {
           </nav>
 
           <div className="side-footer">
+            <div className="side-quick-tools">
+              <button
+                type="button"
+                className="footer-tool-pill"
+                title="예약 작업 · Cron 스케줄러"
+                onClick={() => setPanel("schedules")}
+              >
+                <CalendarClock size={13} />
+                <span>예약 작업</span>
+              </button>
+              <button
+                type="button"
+                className="footer-tool-pill"
+                title="자가 진단 (Doctor) · 사용량 대시보드"
+                onClick={() => setPanel("doctor")}
+              >
+                <Activity size={13} />
+                <span>진단 · 통계</span>
+              </button>
+            </div>
             <button
               className="account-footer-btn"
               aria-label="AI 계정"
@@ -950,7 +1292,13 @@ function App() {
         <section className="session-page" hidden={editor}>
           <div className="chat">
             {!empty && loaded && (
-              <ConversationLog key={session.id} events={events} busy={busy} inspect={inspect} />
+              <ConversationLog
+                key={session.id}
+                events={events}
+                busy={busy}
+                inspect={inspect}
+                onRewind={handleRewind}
+              />
             )}
             <div className={empty ? "welcome" : "composer-zone"}>
               {empty && (
@@ -1029,6 +1377,45 @@ function App() {
                 </div>
               )}
 
+              {queued.length > 0 && (
+                <div className="queue-strip" aria-label="대기열 프롬프트">
+                  {queued.map((item, idx) => (
+                    <div key={item.id} className="queue-item">
+                      <span className="queue-badge">대기 {idx + 1}</span>
+                      <span className="queue-text">{item.text}</span>
+                      {running && idx === 0 && (
+                        <button
+                          type="button"
+                          className="queue-steer-btn"
+                          title="현재 작업을 중단하고 이 지시를 즉시 실행"
+                          onClick={() => {
+                            if (!sessionId) return
+                            steerPendingRef.current[sessionId] = true
+                            control(running.id, "cancel")
+                          }}
+                        >
+                          <Zap size={12} />
+                          즉시 실행
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="queue-remove-btn"
+                        aria-label="대기열 항목 삭제"
+                        onClick={() =>
+                          setQueueBySession((old) => ({
+                            ...old,
+                            [session.id]: (old[session.id] ?? []).filter((q) => q.id !== item.id),
+                          }))
+                        }
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="composer-shell" ref={composerAreaRef}>
                 {!!options.length && (
                   <div className="slash-list">
@@ -1047,6 +1434,7 @@ function App() {
                     agentMode={effectiveAgentMode}
                     busy={busy}
                     onSelectMode={(nextMode) => patchFailover({ agentMode: nextMode })}
+                    onAttachImage={() => imageInputRef.current?.click()}
                     onOpenFiles={() => setPanel("files")}
                     onShowFolder={() => void attempt(() => call("show_folder", session.resource))}
                     onToggleSlash={() => {
@@ -1054,6 +1442,8 @@ function App() {
                       prompt.current?.focus()
                     }}
                     onRunWorkflow={() => runWorkflow()}
+                    onForkSession={handleFork}
+                    onCompactSession={handleCompact}
                     onClose={() => setOpenMenu(null)}
                   />
                 )}
@@ -1108,70 +1498,135 @@ function App() {
                   />
                 )}
 
-                <div className="composer">
-                  <button
-                    type="button"
-                    className={"composer-plus-btn" + (openMenu === "plus" ? " active" : "")}
-                    aria-label="작업 메뉴 열기"
-                    title="파일·권한 모드·명령어"
-                    onClick={() => setOpenMenu((m) => (m === "plus" ? null : "plus"))}
-                  >
-                    <Plus size={17} />
-                  </button>
-                  <textarea
-                    ref={prompt}
-                    rows={1}
-                    aria-label="프롬프트"
-                    maxLength={16000}
-                    value={text}
-                    placeholder={
-                      autoSwitch
-                        ? "무엇이든 요청하세요 (한도 소진 시 다음 AI로 자동 전환)"
-                        : web
-                          ? "공식 서비스에서 보낼 요청을 입력하세요…"
-                          : session.direct && account
-                            ? `${providers[account.provider].name}에게 요청하세요…`
-                            : empty
-                              ? "작업을 입력하거나 / 를 눌러 명령어를 확인하세요"
-                              : "이어서 작업을 요청하세요…"
-                    }
-                    onChange={(e) => {
-                      setHelp(false)
-                      updateText(e.target.value)
-                    }}
-                    onKeyDown={onInput}
-                  />
-                  <div className="composer-send-slot">
-                    {running ? (
-                      <button
-                        className="submit stop"
-                        aria-label="실행 중지"
-                        title="실행 중지 (Esc)"
-                        onClick={() => control(running.id, "cancel")}
-                      >
-                        <Square size={12} fill="currentColor" />
-                      </button>
-                    ) : web ? (
-                      <button
-                        className="copy-open"
-                        title="요청만 클립보드에 복사하고 공식 창 열기"
-                        disabled={busy || !text.trim() || !loaded || !!confirmWrite}
-                        onClick={send}
-                      >
-                        <Copy size={14} />
-                        복사하고 열기
-                      </button>
-                    ) : (
-                      <button
-                        className="submit"
-                        aria-label="보내기"
-                        title="보내기 (Enter)"
-                        onClick={send}
-                        disabled={!text.trim() || busy || !!confirmWrite || !loaded}
-                      >
-                        <ArrowUp size={16} />
-                      </button>
-                    )}
+                <div
+                  className={"composer" + (dragOver ? " dragging" : "") + (attachments.length ? " has-attachments" : "")}
+                  onDragOver={(e) => {
+                    e.preventDefault()
+                    setDragOver(true)
+                  }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={handleDrop}
+                >
+                  {attachments.length > 0 && (
+                    <div className="composer-attachments">
+                      {attachments.map((att) => (
+                        <div key={att.id} className="att-preview-chip">
+                          {att.previewDataUrl ? (
+                            <img src={att.previewDataUrl} alt={att.name} />
+                          ) : (
+                            <span>🖼</span>
+                          )}
+                          <span className="att-name" title={att.name}>
+                            {att.name}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="첨부 이미지 제거"
+                            onClick={() =>
+                              setAttachmentsBySession((old) => ({
+                                ...old,
+                                [session.id]: (old[session.id] ?? []).filter((a) => a.id !== att.id),
+                              }))
+                            }
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="composer-row">
+                    <button
+                      type="button"
+                      className={"composer-plus-btn" + (openMenu === "plus" ? " active" : "")}
+                      aria-label="작업 메뉴 열기"
+                      title="이미지·파일·권한 모드·분기·압축"
+                      onClick={() => setOpenMenu((m) => (m === "plus" ? null : "plus"))}
+                    >
+                      <Plus size={17} />
+                    </button>
+                    <textarea
+                      ref={prompt}
+                      rows={1}
+                      aria-label="프롬프트"
+                      maxLength={16000}
+                      value={text}
+                      placeholder={
+                        busy
+                          ? "작업 중에도 Enter를 눌러 다음 요청을 대기열에 추가하세요…"
+                          : autoSwitch
+                            ? "무엇이든 요청하세요 (Ctrl+V 이미지 첨부 · 한도 소진 시 자동 전환)"
+                            : web
+                              ? "공식 서비스에서 보낼 요청을 입력하세요…"
+                              : session.direct && account
+                                ? `${providers[account.provider].name}에게 요청하세요…`
+                                : empty
+                                  ? "작업을 입력하거나 / 를 눌러 명령어를 확인하세요"
+                                  : "이어서 작업을 요청하세요…"
+                      }
+                      onChange={(e) => {
+                        setHelp(false)
+                        updateText(e.target.value)
+                      }}
+                      onPaste={handlePaste}
+                      onKeyDown={onInput}
+                    />
+                    <div className="composer-send-slot">
+                      {!web && (
+                        <button
+                          type="button"
+                          className={"composer-mic-btn" + (listening ? " active" : "")}
+                          aria-label="음성 입력"
+                          title={listening ? "음성 인식 중지" : "음성으로 프롬프트 입력"}
+                          onClick={toggleVoice}
+                        >
+                          {listening ? <MicOff size={15} /> : <Mic size={15} />}
+                        </button>
+                      )}
+                      {running ? (
+                        <>
+                          {text.trim() && (
+                            <button
+                              type="button"
+                              className="submit queue-btn"
+                              aria-label="대기열에 추가"
+                              title="대기열에 추가 (Enter)"
+                              onClick={enqueueCurrent}
+                            >
+                              <ListPlus size={15} />
+                            </button>
+                          )}
+                          <button
+                            className="submit stop"
+                            aria-label="실행 중지"
+                            title="실행 중지 (Esc)"
+                            onClick={() => control(running.id, "cancel")}
+                          >
+                            <Square size={12} fill="currentColor" />
+                          </button>
+                        </>
+                      ) : web ? (
+                        <button
+                          className="copy-open"
+                          title="요청만 클립보드에 복사하고 공식 창 열기"
+                          disabled={busy || !text.trim() || !loaded || !!confirmWrite}
+                          onClick={send}
+                        >
+                          <Copy size={14} />
+                          복사하고 열기
+                        </button>
+                      ) : (
+                        <button
+                          className="submit"
+                          aria-label="보내기"
+                          title="보내기 (Enter)"
+                          onClick={send}
+                          disabled={!text.trim() || busy || !!confirmWrite || !loaded}
+                        >
+                          <ArrowUp size={16} />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -1355,9 +1810,9 @@ function App() {
                     <FileText size={14} />
                     코드·변경 사항 리뷰
                   </button>
-                  <button onClick={() => runWorkflow()}>
-                    <Workflow size={14} />
-                    워크플로 실행
+                  <button onClick={() => setPanel("agents")}>
+                    <Layers size={14} />
+                    병렬 AI 비교
                   </button>
                 </div>
               )}
@@ -1418,6 +1873,8 @@ function App() {
               busy={busy}
               remote={overview.remote}
               onInsertMention={insertMention}
+              onInsertPrompt={insertPromptSnippet}
+              onRefreshApp={refresh}
               onOpenFiles={() => setPanel("files")}
               onOpenAccounts={openAccounts}
               onSelectAuto={async () => {
@@ -1479,6 +1936,29 @@ function App() {
           }}
           refresh={refresh}
         />
+      ) : panel === "agents" ? (
+        <AgentViewModal
+          overview={overview}
+          session={session}
+          busy={busy || !!confirmWrite}
+          onSelectSession={showSession}
+          refresh={refresh}
+          close={() => setPanel(undefined)}
+        />
+      ) : panel === "schedules" ? (
+        <SchedulesModal
+          overview={overview}
+          session={session}
+          onSelectSession={showSession}
+          refresh={refresh}
+          close={() => setPanel(undefined)}
+        />
+      ) : panel === "doctor" ? (
+        <DoctorUsageModal
+          sessionId={session.id}
+          refresh={refresh}
+          close={() => setPanel(undefined)}
+        />
       ) : panel === "submit" ? (
         account && (
           <SubmitCloud
@@ -1513,6 +1993,12 @@ function App() {
             started={started}
           />
         )
+      )}
+      {notice && !error && (
+        <div role="status" className="toast info">
+          {notice}
+          <IconButton title="닫기" icon={X} click={() => setNotice("")} />
+        </div>
       )}
       {error && (
         <div role="alert" className="toast">
