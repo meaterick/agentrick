@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -66,10 +67,18 @@ function isSafeRelPath(relPath: string): boolean {
   }
 }
 
+function canonicalFsPath(p: string): string {
+  const resolved = path.resolve(p)
+  try {
+    const real = typeof realpathSync.native === "function" ? realpathSync.native(resolved) : realpathSync(resolved)
+    return process.platform === "win32" ? real.toLowerCase() : real
+  } catch {
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved
+  }
+}
+
 function sameFsPath(a: string, b: string): boolean {
-  const ra = path.resolve(a)
-  const rb = path.resolve(b)
-  return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb
+  return canonicalFsPath(a) === canonicalFsPath(b)
 }
 
 export function parseCommandLine(input: string): string[] {
