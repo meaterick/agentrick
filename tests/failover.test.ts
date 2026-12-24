@@ -57,8 +57,9 @@ async function waitRun(app: Runtime, sessionId: string, runId: string, timeoutMs
 }
 
 async function waitState(app: Runtime, sessionId: string, runId: string, expected: string, timeoutMs = 6000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+  // The quota clock may be frozen. Keep polling deadlines on real elapsed time.
+  const deadline = performance.now() + timeoutMs
+  while (performance.now() < deadline) {
     const run = app.session(sessionId).runs.find((r) => r.id === runId)
     if (run?.state === expected) return run
     await sleep(25)
@@ -666,6 +667,8 @@ test("Codex -> Claude -> Gemini failover preserves partial output, deduplicates 
 })
 
 test("all-exhausted waits for earliest resetsAt and auto-resumes live and across restart, while cancel never fails over", async (t: TestContext) => {
+  // Advance only after observing "waiting", even when setup spans a second boundary.
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() })
   const folder = mkdtempSync(path.join(tmpdir(), "agentrick autoresume "))
   let app = new Runtime(folder)
   const { host } = makeHost()
@@ -738,6 +741,7 @@ test("all-exhausted waits for earliest resetsAt and auto-resumes live and across
   const run1 = app.send(sessionId, "Wait for earliest reset")
   const waiting1 = await waitState(app, sessionId, run1, "waiting")
   assert.equal(waiting1.resumeAt, codexResetUntil)
+  t.mock.timers.tick(1100)
   const completed1 = await waitState(app, sessionId, run1, "complete", 5000)
   assert.equal(completed1.activeAccount, codexAcc.id)
   assert.ok(app.session(sessionId).events.some((e) => e.kind === "auto_resume" && e.run === run1))
@@ -761,6 +765,7 @@ test("all-exhausted waits for earliest resetsAt and auto-resumes live and across
   app.engine.direct = router.direct
   app.engine.syncAutoResume()
 
+  t.mock.timers.tick(2100)
   const completed2 = await waitState(app, sessionId, run2, "complete", 6000)
   assert.equal(completed2.activeAccount, codexAcc.id)
 
@@ -776,7 +781,7 @@ test("all-exhausted waits for earliest resetsAt and auto-resumes live and across
   claudeResetUntil = now3 + 600
   const run3 = app.send(sessionId, "Manual resume only")
   await waitState(app, sessionId, run3, "waiting")
-  await sleep(1400)
+  t.mock.timers.tick(1100)
   assert.equal(app.session(sessionId).runs.find((r) => r.id === run3)?.state, "waiting")
   app.control(run3, "resume")
   const completed3 = await waitState(app, sessionId, run3, "complete", 4000)
@@ -1231,13 +1236,16 @@ test("Codex workspace-write + web_search + item events, git handoff state, and s
   let startParams: Record<string, unknown> = {}
   let turnParams: Record<string, unknown> = {}
   const codexTools: ProviderToolEvent[] = []
+  const reviews: string[] = []
   const factory = async (): Promise<Rpc> => {
     let listener: Parameters<Rpc["listen"]>[0] = () => {}
+    let review: Parameters<Rpc["listen"]>[1]
     return {
       close: async () => {},
       notice: async () => ({ threadId: "thread_ws_1", turn: { status: "completed" } }),
-      listen: (cb) => {
+      listen: (cb, request) => {
         listener = cb
+        review = request
       },
       call: async (method, params) => {
         if (method === "account/read") return { account: { email: "dev@openai.test", planType: "plus", type: "chatgpt" } }
@@ -1254,12 +1262,41 @@ test("Codex workspace-write + web_search + item events, git handoff state, and s
             },
           }
         }
-        if (method === "thread/start") {
+        if (method === "thread/start" || method === "thread/resume") {
           startParams = params as Record<string, unknown>
           return { thread: { id: "thread_ws_1" } }
         }
         if (method === "turn/start") {
           turnParams = params as Record<string, unknown>
+          assert.ok(review)
+          const signal = AbortSignal.timeout(1000)
+          const mcp = {
+            method: "mcpServer/elicitation/request",
+            params: {
+              threadId: "thread_ws_1",
+              serverName: "github",
+              mode: "form",
+              message: "Create a branch?",
+              requestedSchema: { type: "object", properties: {} },
+              _meta: {
+                tool_name: "create_branch",
+                tool_params: { branch: "fix/tree", token: "sensitive" },
+                persist: ["session", "always"],
+              },
+            },
+          }
+          const canApprove = turnParams.approvalPolicy === "on-request"
+          assert.deepEqual(await review(mcp, signal), {
+            action: canApprove ? "accept" : "decline", content: canApprove ? {} : null, _meta: null,
+          })
+          const result = await review({
+            method: "item/commandExecution/requestApproval",
+            params: { threadId: "thread_ws_1", cwd: workspace, command: "npm run build" },
+          }, signal)
+          assert.deepEqual(result, { decision: "decline" })
+          assert.deepEqual(await review({
+            ...mcp, params: { ...mcp.params, mode: "url", url: "https://example.org/" },
+          }, signal), { action: "decline", content: null, _meta: null })
           listener({
             method: "item/started",
             params: {
@@ -1293,7 +1330,10 @@ test("Codex workspace-write + web_search + item events, git handoff state, and s
       },
     }
   }
-  const subs = new Subscriptions(app.store, folder, factory, async () => {})
+  const subs = new Subscriptions(app.store, folder, factory, async () => {}, undefined, async ({ detail }) => {
+    reviews.push(detail)
+    return detail.includes("create_branch")
+  })
   await subs.account(codexAcc.id, "confirm")
   const codexRes = await subs.asAdapter().turn({
     account: codexAcc,
@@ -1301,13 +1341,24 @@ test("Codex workspace-write + web_search + item events, git handoff state, and s
     cwd: workspace,
     agentMode: "auto",
     effort: "high",
-    model: "gpt-5.3-codex",
+    model: "gpt-6.2-sol",
+    imagePaths: [path.join(folder, "shot.png")],
     webSearch: true,
     signal: AbortSignal.timeout(5000),
     onDelta: () => {},
     onTool: (ev) => codexTools.push(ev),
   })
   assert.equal(startParams.sandbox, "workspace-write")
+  assert.equal(startParams.approvalPolicy, "on-request")
+  assert.equal(turnParams.approvalPolicy, "on-request")
+  assert.equal(turnParams.approvalsReviewer, "user")
+  assert.equal(startParams.model, "gpt-6.2-sol")
+  assert.equal(turnParams.model, startParams.model)
+  assert.deepEqual((turnParams.input as unknown[])[1], { type: "localImage", path: path.join(folder, "shot.png") })
+  assert.equal(reviews.length, 2)
+  assert.match(reviews[0], /fix\/tree/)
+  assert.doesNotMatch(reviews[0], /sensitive/)
+  assert.match(reviews[1], /npm run build/)
   assert.equal(startParams.cwd, workspace)
   assert.deepEqual(startParams.config, { web_search: "live" })
   assert.equal(turnParams.effort, "high")
@@ -1316,6 +1367,21 @@ test("Codex workspace-write + web_search + item events, git handoff state, and s
   assert.ok(codexTools.some((t) => t.tool === "WebSearch"))
   assert.equal(codexRes.usage?.input, 800)
   assert.equal(codexRes.usage?.cacheRead, 600)
+  for (const agentMode of ["accept-edits", "plan", "chat"] as const) {
+    await subs.asAdapter().turn({
+      account: codexAcc,
+      prompt: "Continue",
+      sessionId: codexRes.sessionId,
+      cwd: workspace,
+      agentMode,
+      signal: AbortSignal.timeout(5000),
+      onDelta: () => {},
+    })
+    assert.equal(startParams.threadId, codexRes.sessionId)
+    assert.equal(startParams.approvalPolicy, agentMode === "accept-edits" ? "on-request" : "never")
+    assert.equal(turnParams.approvalPolicy, startParams.approvalPolicy)
+  }
+  assert.equal(reviews.length, 4)
 
   // 2. Workspace capabilities discovers CLAUDE.md, AGENTS.md, and MCP server names WITHOUT leaking secrets
   writeFileSync(path.join(workspace, "CLAUDE.md"), "# Claude instructions\n")

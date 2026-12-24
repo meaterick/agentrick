@@ -18,6 +18,7 @@ import type {
   WebAccount,
 } from "../shared/cloud.ts"
 import { check, redact } from "../shared/safety.ts"
+import type { SecurityPolicy } from "../shared/features.ts"
 import { classifyProviderError, DEFAULT_QUOTA_COOLDOWN_SEC, parseResetTime } from "./failover.ts"
 
 export interface ProviderInspection {
@@ -41,11 +42,13 @@ export interface ProviderToolEvent {
 export interface ProviderTurnOptions {
   account: WebAccount
   prompt: string
+  imagePaths?: string[]
   cwd?: string
   agentMode?: AgentMode
   effort?: ReasoningEffort
   model?: string
   webSearch?: boolean
+  securityPolicy?: SecurityPolicy
   inheritHostConfig?: boolean
   sessionId?: string
   expectedIdentity?: string
@@ -69,7 +72,7 @@ export interface ProviderAdapter {
   logout(account: WebAccount, signal: AbortSignal): Promise<Subscription>
   turn(options: ProviderTurnOptions): Promise<ProviderTurnResult>
   detectHost?(signal: AbortSignal): Promise<ProviderInspection | null>
-  listModels?(signal: AbortSignal): Promise<ModelOption[]>
+  listModels?(signal: AbortSignal, accountId?: string): Promise<ModelOption[]>
   close?(): void
 }
 

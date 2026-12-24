@@ -148,7 +148,7 @@ async function request(local: Runtime, method: string, args: unknown[]) {
     case "pool_status":
       return router.poolStatus(args[0] === true)
     case "list_models":
-      return router.listModels(args[0] as Provider)
+      return router.listModels(args[0] as Provider, typeof args[1] === "string" ? args[1] : undefined)
     case "detect_accounts":
       return router.detectAccounts()
     case "auto_sync":
@@ -388,6 +388,21 @@ async function openWindow() {
     (home, signal, agentCapable) => connectCodex(executable, home, signal, agentCapable),
     (id, url) => cloud.authorize(id, url),
     runCodexCloud(executable),
+    async ({ title, detail, signal }) => {
+      if (exiting || !window || window.isDestroyed() || signal.aborted) return false
+      if (window.isMinimized()) window.restore()
+      const { response } = await dialog.showMessageBox(window, {
+        type: "question",
+        title: "Agentrick · Codex 승인",
+        message: title,
+        detail,
+        buttons: ["거절", "이번 요청 허용"],
+        defaultId: 0,
+        cancelId: 0,
+        signal,
+      })
+      return response === 1 && !exiting && !signal.aborted
+    },
   )
   router = new ProviderRouter(runtime, subscriptions, {
     codexBinary: executable,

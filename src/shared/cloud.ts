@@ -53,7 +53,7 @@ export interface ModelOption {
   label: string
   isDefault?: boolean
 }
-// Shared curated presets per provider; live CLI discovery (Codex model/list, agy models) augments these.
+// Codex uses these only until the account's model/list is available.
 export const MODEL_PRESETS: Record<Provider, ModelOption[]> = {
   claude: [
     { id: "opus", label: "Opus (최신)" },
@@ -65,8 +65,12 @@ export const MODEL_PRESETS: Record<Provider, ModelOption[]> = {
     { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
   ],
   codex: [
-    { id: "gpt-6.1-sol", label: "GPT-6.1-Sol (기본)", isDefault: true },
-    { id: "gpt-6-astra", label: "GPT-6-Astra (최고 성능)" },
+    { id: "gpt-6.3-astra", label: "GPT-6.3-Astra" },
+    { id: "gpt-6.2-sol", label: "GPT-6.2-Sol" },
+    { id: "gpt-6.2-astra", label: "GPT-6.2-Astra" },
+    { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
+    { id: "gpt-6.1-sol", label: "GPT-6.1-Sol" },
+    { id: "gpt-6-astra", label: "GPT-6-Astra" },
     { id: "gpt-6-sol", label: "GPT-6-Sol" },
     { id: "gpt-6-luna", label: "GPT-6-Luna" },
     { id: "gpt-5.6-sol", label: "GPT-5.6-Sol" },
@@ -230,7 +234,7 @@ export interface CloudOperations {
   failover_save: (config: FailoverConfig) => FailoverConfig
   failover_select: (session: string, enabled: boolean) => void
   pool_status: (refresh?: boolean) => AccountStatus[]
-  list_models: (provider: Provider) => ModelOption[]
+  list_models: (provider: Provider, accountId?: string) => ModelOption[]
   detect_accounts: () => WebAccount[]
   auto_sync: (sessionId?: string) => AutoSyncResult
   quick_connect: (provider: Provider, sessionId?: string) => QuickConnectResult

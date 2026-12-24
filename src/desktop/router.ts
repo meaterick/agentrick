@@ -62,7 +62,7 @@ import {
   type FileSnapshot,
 } from "./failover.ts"
 
-import type { FeatureManager } from "./features.ts"
+import { sessionImagePath, type FeatureManager } from "./features.ts"
 import { sendWebhookNotification } from "./remote_server.ts"
 
 const DIRECT_PROVIDERS = new Set<Provider>(["codex", "claude", "gemini", "command"])
@@ -91,7 +91,7 @@ export class ProviderRouter {
   private features?: FeatureManager
   private active = new Map<string, AbortController>()
   private installing = new Map<InstallableProvider, AbortController>()
-  private modelCache = new Map<Provider, { at: number; items: ModelOption[] }>()
+  private modelCache = new Map<string, { at: number; items: ModelOption[] }>()
   private remoteControl = new RemoteControlManager()
   private codexBinary?: string
   private defaultBrowser: () => Browser
@@ -236,9 +236,11 @@ export class ProviderRouter {
     return config
   }
 
-  async listModels(provider: Provider): Promise<ModelOption[]> {
+  async listModels(provider: Provider, accountId?: string): Promise<ModelOption[]> {
     check(DIRECT_PROVIDERS.has(provider), "지원하지 않는 서비스입니다.")
-    const cached = this.modelCache.get(provider)
+    if (accountId) check(this.store.get("accounts", accountId).provider === provider, "AI 계정을 확인하세요.")
+    const key = accountId ?? provider
+    const cached = this.modelCache.get(key)
     const now = Date.now()
     if (cached && now - cached.at < 300_000) return cached.items
 
@@ -246,17 +248,19 @@ export class ProviderRouter {
     let discovered: ModelOption[] = []
     const adapter = this.adapters[provider]
     if (adapter?.listModels) {
-      discovered = await adapter.listModels(AbortSignal.timeout(8000)).catch(() => [])
+      discovered = await adapter.listModels(AbortSignal.timeout(8000), accountId).catch(() => [])
     }
 
+    // Do not reintroduce hidden models or cache an offline fallback after a failed probe.
+    if (provider === "codex" && !discovered.length) return presets
     const merged: ModelOption[] = []
     const seen = new Set<string>()
-    for (const item of [...discovered, ...presets]) {
+    for (const item of provider === "codex" ? discovered : [...discovered, ...presets]) {
       if (!item.id || seen.has(item.id)) continue
       seen.add(item.id)
       merged.push(item)
     }
-    this.modelCache.set(provider, { at: now, items: merged })
+    this.modelCache.set(key, { at: now, items: merged })
     return merged
   }
 
@@ -299,6 +303,7 @@ export class ProviderRouter {
     const nowSec = Math.floor(Date.now() / 1000)
     const prev = this.store.find("quotas", accountId)
     const resolvedIdentity = status.signedIn ? (identity || prev?.identity) : undefined
+    if (prev?.identity !== resolvedIdentity) this.modelCache.delete(accountId)
     if (status.remaining?.includes(0)) {
       const resets = status.remaining.flatMap((n, i) => (n === 0 && status.resets?.[i] ? [status.resets[i]] : []))
       const until = resets.length ? Math.max(...resets) : nowSec + DEFAULT_QUOTA_COOLDOWN_SEC
@@ -340,6 +345,7 @@ export class ProviderRouter {
     )
     if (account.provider === "codex") {
       const result = await this.codex.account(id, action)
+      if (action === "login" || action === "logout") this.modelCache.delete(id)
       if (action === "logout" || action === "revoke") this.store.remove("cooldowns", id)
       const saved = this.saveQuota(id, result, action === "logout" ? "" : this.codex.groupIdentity(id))
       if ((action === "login" || action === "confirm" || saved.confirmed) && saved.signedIn) {
@@ -777,9 +783,13 @@ export class ProviderRouter {
       }
     }
 
+    const images = job.attachments?.map((image) => ({
+      name: image.name,
+      path: sessionImagePath(this.runtime.data, job.session, image),
+    }))
     const attachmentNote =
-      job.attachments && job.attachments.length > 0
-        ? `\n\n[첨부 이미지 — 직접 읽고 참고하세요]\n${job.attachments.map((a) => `- ${a.name}: ${a.path}`).join("\n")}`
+      images?.length
+        ? `\n\n[첨부 이미지 — 직접 읽고 참고하세요]\n${images.map((a) => `- ${a.name}: ${a.path}`).join("\n")}`
         : ""
     const promptWithAttachments = (job.prompt ?? "") + attachmentNote
     const memoryContext = this.features ? this.features.formatMemoriesContext(folder?.id) : ""
@@ -850,7 +860,7 @@ export class ProviderRouter {
 
         const handoff = buildHandoffPrompt({
           mode,
-          prompt: promptWithAttachments,
+          prompt: account.provider === "codex" ? job.prompt ?? "" : promptWithAttachments,
           transcript: mode === "delta" ? deltaTurns : fullTranscript,
           partial: partialText || undefined,
           fromLabel:
@@ -935,11 +945,13 @@ export class ProviderRouter {
           const result = await adapter.turn({
             account,
             prompt: finalPrompt,
+            imagePaths: account.provider === "codex" ? images?.map((image) => image.path) : undefined,
             cwd: isAgentMode ? workspaceRoot : undefined,
             agentMode: effectiveMode,
             effort: config.effort,
             model: selectedModel,
             webSearch: allowWebSearch,
+            securityPolicy: config.securityPolicy,
             inheritHostConfig: config.inheritHostConfig,
             sessionId: useNativeResume ? savedSession!.id : undefined,
             expectedIdentity: useNativeResume ? savedSession!.identity : undefined,

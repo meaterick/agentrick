@@ -5,6 +5,9 @@ import { tmpdir } from "node:os"
 import { mkdtempSync, rmSync } from "node:fs"
 import { setTimeout as sleep } from "node:timers/promises"
 import { CloudProfiles } from "../src/desktop/cloud.ts"
+import { ProviderRouter } from "../src/desktop/router.ts"
+import { reviewCodexRequest } from "../src/desktop/codex_approvals.ts"
+import { DEFAULT_SECURITY_POLICY } from "../src/shared/features.ts"
 import {
   Subscriptions,
   codexEnv,
@@ -316,6 +319,94 @@ test("managed ChatGPT login, streaming, resume, account change and cloud submiss
   )
 })
 
+test("Codex model discovery uses each profile, retries failed probes and follows unique cursors", async (t) => {
+  const { app, folder, profiles } = setup(t)
+  const first = profiles.add("codex", "one", "default")
+  const second = profiles.add("codex", "two", "default")
+  const probes: string[] = []
+  const factory = async (home: string): Promise<Rpc> => ({
+    listen() {},
+    async close() {},
+    async notice() { throw Error("unexpected notice") },
+    async call(method, params) {
+      assert.equal(method, "model/list")
+      probes.push(home)
+      if (probes.length === 1) throw Error("offline")
+      const cursor = (params as { cursor?: string }).cursor
+      if (cursor) {
+        assert.equal(cursor, "page-two")
+        return { data: [{ id: "gpt-6.2-sol" }, { id: "gpt-6.3-astra" }], nextCursor: cursor }
+      }
+      return {
+        data: [
+          { id: "catalog-key", model: "gpt-6.2-sol", isDefault: true },
+          { id: "gpt-6.2-astra", hidden: true },
+          { id: "invalid;name" },
+          { id: 1234, model: null },
+        ],
+        nextCursor: "page-two",
+      }
+    },
+  })
+  const service = new Subscriptions(app.store, folder, factory, async () => {})
+  const router = new ProviderRouter(app, service)
+  const presets = await router.listModels("codex", first.id)
+  assert.ok(presets.some((m) => m.id === "gpt-6.2-astra"))
+  const models = await router.listModels("codex", first.id)
+  assert.deepEqual(models.map((m) => m.id), ["gpt-6.2-sol", "gpt-6.3-astra"])
+  assert.equal(models[0].isDefault, true)
+  await router.listModels("codex", first.id)
+  await router.listModels("codex", second.id)
+  assert.deepEqual(probes.map((home) => path.basename(home)), [first.id, first.id, first.id, second.id, second.id])
+  await assert.rejects(service.listModels(AbortSignal.timeout(500), "../other"))
+})
+
+test("Codex reviews only the active workspace and never grants persistent or cancelled requests", async (t) => {
+  const { folder } = setup(t)
+  const controller = new AbortController()
+  const shown: string[] = []
+  const context = {
+    thread: "thread_one",
+    workspace: folder,
+    account: "one",
+    edits: new Map([["patch", ["fix.patch"]], ["outside", ["../other.txt"]]]),
+    signal: controller.signal,
+    confirm: async ({ detail }: { detail: string }) => {
+      shown.push(detail)
+      return true
+    },
+  }
+  const request = (method: string, params: Record<string, unknown>) => ({
+    method, params: { threadId: context.thread, ...params },
+  })
+  const file = "item/fileChange/requestApproval"
+  const command = request("item/commandExecution/requestApproval", { command: "npm run build" })
+  const network = request("item/permissions/requestApproval", { permissions: { network: { enabled: true } } })
+  assert.deepEqual(await reviewCodexRequest(request(file, { itemId: "patch" }), context), { decision: "accept" })
+  assert.match(shown[0], /fix.patch/)
+  assert.deepEqual(await reviewCodexRequest(network, context), {
+    permissions: { network: { enabled: true } }, scope: "turn",
+  })
+  assert.deepEqual(await reviewCodexRequest(network, {
+    ...context, policy: { ...DEFAULT_SECURITY_POLICY, networkAccess: "deny" },
+  }), { permissions: {}, scope: "turn" })
+  for (const invalid of [
+    request(file, { itemId: "outside" }),
+    request(file, { itemId: "patch", grantRoot: "../outside" }),
+    request(file, { threadId: "another", itemId: "patch" }),
+    request("item/commandExecution/requestApproval", { command: "git push --force" }),
+  ]) assert.deepEqual(await reviewCodexRequest(invalid, context), { decision: "decline" })
+  assert.deepEqual(await reviewCodexRequest(command, { ...context, workspace: undefined }), { decision: "decline" })
+  assert.equal(shown.length, 2)
+  assert.deepEqual(await reviewCodexRequest(command, {
+    ...context,
+    confirm: async () => {
+      controller.abort()
+      return true
+    },
+  }), { decision: "decline" })
+})
+
 test(
   "bundled Codex CLI starts with an isolated empty account and needs no credentials",
   { skip: process.arch !== "x64" || !["win32", "linux"].includes(process.platform) },
@@ -342,13 +433,20 @@ test(
       // rejecting boolean web_search: true with -32600 invalid configuration.
       const started = (await rpc.call("thread/start", {
         cwd: folder,
-        approvalPolicy: "never",
+        approvalPolicy: "on-request",
+        approvalsReviewer: "user",
         sandbox: "workspace-write",
+        model: "gpt-6.3-astra",
         config: { web_search: "live" },
-      })) as { thread?: { id?: string } }
+      })) as { thread?: { id?: string }; model: string; approvalPolicy: string; approvalsReviewer: string }
       assert.ok(typeof started.thread?.id === "string" && started.thread.id.length > 0)
+      assert.equal(started.model, "gpt-6.3-astra")
+      assert.equal(started.approvalPolicy, "on-request")
+      assert.equal(started.approvalsReviewer, "user")
       const listed = (await rpc.call("model/list", {})) as { data?: Array<{ id?: string; hidden?: boolean }> }
-      assert.ok(Array.isArray(listed.data) && listed.data.some((m) => !m.hidden && typeof m.id === "string"))
+      for (const id of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]) {
+        assert.ok(listed.data?.some((m) => !m.hidden && m.id === id), id)
+      }
     } finally {
       await rpc.close()
     }

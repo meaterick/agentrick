@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { createInterface } from "node:readline"
 import { z } from "zod"
@@ -8,16 +8,18 @@ import { directory } from "../core/files.ts"
 import type { Engine } from "../core/engine.ts"
 import { Stop } from "../core/agents.ts"
 import { uid, type Store } from "../core/store.ts"
-import { taskLink, type ModelOption, type Subscription, type TokenUsage } from "../shared/cloud.ts"
+import { MODEL_ID_PATTERN, taskLink, type ModelOption, type Subscription, type TokenUsage } from "../shared/cloud.ts"
 import { check, clean, redact } from "../shared/safety.ts"
 import { createRedactingStream, SessionExpiredError, type ProviderAdapter } from "./cli.ts"
 import { classifyProviderError, DEFAULT_QUOTA_COOLDOWN_SEC, parseResetTime } from "./failover.ts"
+import { reviewCodexRequest, type ConfirmCodexAction } from "./codex_approvals.ts"
 
 type Notice = { method: string; params: Record<string, unknown> }
+type RequestHandler = (request: Notice, signal: AbortSignal) => Promise<unknown>
 export interface Rpc {
   call(method: string, params?: unknown): Promise<unknown>
   notice(method: string): Promise<Notice["params"]>
-  listen(cb: (notice: Notice) => void): void
+  listen(cb: (notice: Notice) => void, request?: RequestHandler): void
   close(): Promise<void>
 }
 
@@ -28,6 +30,11 @@ export function codexEnv(home: string) {
   for (const key of [
     "SYSTEMROOT",
     "WINDIR",
+    "COMSPEC",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "SYSTEMDRIVE",
     "PATH",
     "PATHEXT",
     "TEMP",
@@ -66,7 +73,7 @@ export async function connectCodex(
         'forced_login_method="chatgpt"',
         'cli_auth_credentials_store="keyring"',
         'model_provider="openai"',
-        'approval_policy="never"',
+        'approval_policy="on-request"',
       ]
     : [
         'forced_login_method="chatgpt"',
@@ -86,6 +93,11 @@ export async function connectCodex(
           "shell_snapshot",
         ].map((k) => "features." + k + "=false"),
       ]
+  // An isolated Windows profile has no interactive CLI onboarding to select a sandbox.
+  if (agentCapable && process.platform === "win32") {
+    const configured = /^\s*(?:\[windows\]|windows\.sandbox\s*=|(?:elevated_|experimental_)windows_sandbox\s*=)/m
+    if (!configured.test(readFileSync(config, "utf8"))) settings.push('windows.sandbox="unelevated"')
+  }
   const child = spawn(
     executable,
     ["app-server", "--listen", "stdio://", ...settings.flatMap((s) => ["-c", s])],
@@ -105,11 +117,16 @@ export async function connectCodex(
   let stopped: Error | undefined
   let seq = 0
   let listener: (n: Notice) => void = () => {}
+  let handleRequest: RequestHandler | undefined
+  // Server-initiated request IDs can overlap our outgoing RPC IDs.
+  const reviews = new Map<number | string, AbortController>()
   const stop = (cause: Error) => {
     if (stopped) return
     stopped = cause
     for (const waiter of pending.values()) waiter.reject(cause)
     pending.clear()
+    for (const review of reviews.values()) review.abort(cause)
+    reviews.clear()
     child.stdin.destroy()
     if (child.exitCode === null) child.kill()
   }
@@ -120,16 +137,31 @@ export async function connectCodex(
   child.on("close", failure)
   child.stdin.on("error", failure)
   const send = (data: unknown) => child.stdin.write(JSON.stringify(data) + "\n")
+  const respond = async (id: string | number, request: Notice) => {
+    const controller = new AbortController()
+    reviews.set(id, controller)
+    try {
+      const result = await handleRequest?.(request, controller.signal)
+      if (stopped || controller.signal.aborted) return
+      if (result === undefined) send({ id, error: { code: -32601, message: "Operation not supported" } })
+      else send({ id, result })
+    } catch {
+      if (!stopped && !controller.signal.aborted)
+        send({ id, error: { code: -32603, message: "Could not review request" } })
+    } finally {
+      if (reviews.get(id) === controller) reviews.delete(id)
+    }
+  }
   const lines = createInterface({ input: child.stdout })
   lines.on("line", (line) => {
     if (stopped) return
     try {
       const msg = JSON.parse(line)
       if (msg.method && msg.id != null) {
-        // Never grant interactive approval popups silently; approvalPolicy="never" handles policy.
-        send({ id: msg.id, error: { code: -32601, message: "Operation not supported" } })
+        if (!reviews.has(msg.id)) void respond(msg.id, msg)
         return
       }
+      if (msg.method === "serverRequest/resolved") reviews.get(msg.params?.requestId)?.abort()
       const key = msg.id ?? msg.method
       const waiter = pending.get(key)
       if (waiter) {
@@ -167,8 +199,9 @@ export async function connectCodex(
       return result
     },
     notice: (method) => wait(method) as Promise<Notice["params"]>,
-    listen: (cb) => {
+    listen: (cb, request) => {
       listener = cb
+      handleRequest = request
     },
     async close() {
       signal.removeEventListener("abort", abort)
@@ -178,7 +211,7 @@ export async function connectCodex(
   }
   try {
     await rpc.call("initialize", {
-      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.6.0" },
+      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.8.0" },
       capabilities: { experimentalApi: false },
     })
     send({ method: "initialized", params: {} })
@@ -290,6 +323,7 @@ export function runCodexCloud(executable: string): CloudCli {
 type Factory = (home: string, signal: AbortSignal, agentCapable?: boolean) => Promise<Rpc>
 export class Subscriptions {
   private cloud?: CloudCli
+  private confirmAction?: ConfirmCodexAction
   private create: Factory
   private store: Store
   private root: string
@@ -302,8 +336,10 @@ export class Subscriptions {
     create: Factory,
     authorize: (id: string, url: string) => Promise<void>,
     cloud?: CloudCli,
+    confirmAction?: ConfirmCodexAction,
   ) {
     this.cloud = cloud
+    this.confirmAction = confirmAction
     this.store = store
     this.root = root
     this.create = create
@@ -655,13 +691,17 @@ export class Subscriptions {
               throw new SessionExpiredError("로그인 계정이 변경되었습니다.")
             }
             const workspaceCwd = mode !== "chat" && options.cwd ? directory(options.cwd) : undefined
-            const sandbox =
-              mode === "full-auto"
-                ? "danger-full-access"
-                : mode === "accept-edits" || mode === "auto"
-                  ? "workspace-write"
-                  : "read-only"
-            const networkAccess = (mode === "auto" || mode === "full-auto") && options.webSearch !== false
+            const policy = options.securityPolicy
+            const allowNetwork = !policy || policy.networkAccess === "allow"
+            const unrestricted = mode === "full-auto" && policy?.sandboxMode !== "strict" && allowNetwork
+            const sandbox = !workspaceCwd || mode === "plan"
+              ? "read-only"
+              : unrestricted ? "danger-full-access" : "workspace-write"
+            const networkAccess = sandbox !== "read-only" && (mode === "auto" || mode === "full-auto") &&
+              options.webSearch !== false && allowNetwork
+            const approval = sandbox === "read-only" || !this.confirmAction
+              ? { approvalPolicy: "never" }
+              : { approvalPolicy: "on-request", approvalsReviewer: "user" }
             const sandboxPolicy =
               sandbox === "danger-full-access"
                 ? { type: "dangerFullAccess" as const }
@@ -674,9 +714,7 @@ export class Subscriptions {
                       excludeSlashTmp: false,
                     }
                   : { type: "readOnly" as const, networkAccess }
-            const configOverrides: Record<string, unknown> = {}
-            if (options.webSearch !== false && mode !== "chat") configOverrides.web_search = "live"
-            else configOverrides.web_search = "disabled"
+            const webSearch = options.webSearch !== false && mode !== "chat" && allowNetwork
 
             const previous = options.sessionId
             let thread: string
@@ -685,9 +723,9 @@ export class Subscriptions {
                 ...(previous ? { threadId: previous } : {}),
                 ...(workspaceCwd ? { cwd: workspaceCwd } : {}),
                 ...(options.model?.trim() ? { model: options.model.trim() } : {}),
-                ...(Object.keys(configOverrides).length ? { config: configOverrides } : {}),
+                config: { web_search: webSearch ? "live" : "disabled" },
                 sandbox,
-                approvalPolicy: "never",
+                ...approval,
                 modelProvider: "openai",
               })
               thread = z.object({ thread: z.object({ id }) }).parse(result).thread.id
@@ -699,6 +737,18 @@ export class Subscriptions {
             options.onSession?.(thread, groupIdentity)
             const redactor = createRedactingStream(options.onDelta)
             let usage: TokenUsage | undefined
+            const edits = new Map<string, string[]>()
+            const review: RequestHandler = (request, signal) =>
+              reviewCodexRequest(request, {
+                thread,
+                workspace: sandbox === "read-only" ? undefined : workspaceCwd,
+                account: options.account.name,
+                policy,
+                edits,
+                signal,
+                confirm: this.confirmAction,
+                onTool: options.onTool,
+              })
             rpc.listen(({ method, params }) => {
               if (method === "account/rateLimits/updated") {
                 const changes = z.record(z.string(), z.unknown()).parse(params.rateLimits)
@@ -740,18 +790,16 @@ export class Subscriptions {
                     status: itemStatus,
                   })
                 } else if (itemType === "fileChange" && Array.isArray(item.changes)) {
-                  const files = item.changes
-                    .map((c) =>
-                      c && typeof c === "object" && typeof (c as { path?: unknown }).path === "string"
-                        ? (c as { path: string }).path
-                        : "",
-                    )
-                    .filter(Boolean)
-                    .slice(0, 4)
-                    .join(", ")
+                  const paths = item.changes.flatMap((change) =>
+                    [change?.path, change?.kind?.move_path].filter((p): p is string => typeof p === "string"),
+                  )
+                  if (typeof item.id === "string") {
+                    if (method === "item/started") edits.set(item.id, paths)
+                    else edits.delete(item.id)
+                  }
                   options.onTool?.({
                     tool: "Edit",
-                    summary: files || "파일 변경",
+                    summary: redact(paths.slice(0, 4).join(", ")) || "파일 변경",
                     status: itemStatus,
                   })
                 } else if (itemType === "mcpToolCall") {
@@ -787,7 +835,7 @@ export class Subscriptions {
                   }
                 }
               }
-            })
+            }, review)
             options.signal.throwIfAborted()
             const [completed] = await Promise.all([
               rpc.notice("turn/completed"),
@@ -796,8 +844,11 @@ export class Subscriptions {
                 ...(workspaceCwd ? { cwd: workspaceCwd } : {}),
                 ...(options.model?.trim() ? { model: options.model.trim() } : {}),
                 ...(options.effort ? { effort: options.effort } : {}),
-                input: [{ type: "text", text: clean(options.prompt), text_elements: [] }],
-                approvalPolicy: "never",
+                input: [
+                  { type: "text", text: clean(options.prompt), text_elements: [] },
+                  ...(options.imagePaths ?? []).map((path) => ({ type: "localImage", path })),
+                ],
+                ...approval,
                 sandboxPolicy,
               }),
             ])
@@ -819,30 +870,42 @@ export class Subscriptions {
           mode !== "chat",
         )
       },
-      listModels: (signal) => this.listModels(signal),
+      listModels: (signal, accountId) => this.listModels(signal, accountId),
       close: () => this.close(),
     }
   }
-  async listModels(signal: AbortSignal): Promise<ModelOption[]> {
-    const probeHome = path.join(this.root, "codex", "_models_probe")
-    const rpc = await this.create(probeHome, signal, false)
+  async listModels(signal: AbortSignal, accountId?: string): Promise<ModelOption[]> {
+    if (accountId !== undefined) {
+      check(
+        /^[a-f0-9]{32}$/.test(accountId) && this.store.get("accounts", accountId).provider === "codex",
+        "Codex 계정을 선택하세요.",
+      )
+    }
+    const home = path.join(this.root, "codex", accountId ?? "_models_probe")
+    const rpc = await this.create(home, signal, false)
     try {
-      const raw = (await rpc.call("model/list", {})) as {
-        data?: Array<{ id?: unknown; model?: unknown; displayName?: unknown; hidden?: unknown; isDefault?: unknown }>
+      const models = new Map<string, ModelOption>()
+      const cursors = new Set<string>()
+      let cursor: string | undefined
+      const trimmed = (value: unknown) => typeof value === "string" ? value.trim() : ""
+      while (true) {
+        signal.throwIfAborted()
+        const page = (await rpc.call("model/list", { cursor, includeHidden: false })) as {
+          data: Record<string, unknown>[]
+          nextCursor?: unknown
+        }
+        for (const item of page.data) {
+          if (!item || item.hidden) continue
+          const id = trimmed(item.model) || trimmed(item.id)
+          if (!id || !MODEL_ID_PATTERN.test(id) || models.has(id)) continue
+          const display = trimmed(item.displayName) || id
+          models.set(id, item.isDefault === true ? { id, label: display + " (기본)", isDefault: true } : { id, label: display })
+        }
+        cursor = trimmed(page.nextCursor)
+        if (!cursor || cursors.has(cursor)) break
+        cursors.add(cursor)
       }
-      const list = Array.isArray(raw?.data) ? raw.data : []
-      const out: ModelOption[] = []
-      const seen = new Set<string>()
-      for (const item of list) {
-        if (!item || typeof item !== "object" || item.hidden === true) continue
-        const id = typeof item.id === "string" ? item.id.trim() : typeof item.model === "string" ? item.model.trim() : ""
-        if (!id || seen.has(id)) continue
-        seen.add(id)
-        const display = typeof item.displayName === "string" && item.displayName.trim() ? item.displayName.trim() : id
-        const isDefault = item.isDefault === true
-        out.push({ id, label: isDefault ? `${display} (기본)` : display, ...(isDefault ? { isDefault: true } : {}) })
-      }
-      return out
+      return [...models.values()]
     } finally {
       await rpc.close().catch(() => {})
     }
