@@ -38,6 +38,7 @@ async function waitRun(app: Runtime, sessionId: string, runId: string, timeoutMs
 function initGitRepo(dir: string) {
   mkdirSync(dir, { recursive: true })
   execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" })
+  execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: dir, stdio: "ignore" })
   execFileSync("git", ["config", "user.email", "test@agentrick.local"], { cwd: dir, stdio: "ignore" })
   execFileSync("git", ["config", "user.name", "Agentrick Test"], { cwd: dir, stdio: "ignore" })
   writeFileSync(path.join(dir, "app.ts"), "export const v = 1\n", "utf8")
