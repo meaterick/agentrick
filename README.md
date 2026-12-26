@@ -99,6 +99,6 @@ npm start
 npm run dist:win
 ```
 
-빌드 결과는 `release\Agentrick-Setup-1.5.0.exe`와 `release\win-unpacked\Agentrick.exe`입니다. Windows CI는 설치기를 실행하고 설치된 앱에서 화면 테스트를 수행합니다. 배포 시 `package.json`과 잠금 파일의 버전을 올리고 일치하는 `vX.Y.Z` 태그를 푸시하면 Windows 검증을 거친 설치기가 GitHub Releases에 게시됩니다.
+빌드 결과는 `release\Agentrick-Setup-X.Y.Z.exe`와 `release\win-unpacked\Agentrick.exe`입니다. Windows CI는 설치기를 실행하고 설치된 앱에서 화면 테스트를 수행합니다. 배포 시 `package.json`과 잠금 파일의 버전을 올리고 일치하는 `vX.Y.Z` 태그를 푸시하면 Windows 검증을 거친 설치기가 GitHub Releases에 게시됩니다.
 
 자동 테스트는 공식 CLI의 비로그인 상태와 로그인 시작·취소를 실제로 확인합니다. 로그인 완료 뒤의 잔여량 조회, 메시지 스트리밍, 스레드 재개 및 클라우드 제출은 모의 응답으로 검증합니다. 실제 공급자 계정과 결제는 자동 테스트에서 사용하지 않습니다.

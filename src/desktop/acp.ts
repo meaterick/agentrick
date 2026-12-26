@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process"
 import { Readable, Writable } from "node:stream"
 import { ClientApp, ndJsonStream, PROTOCOL_VERSION, type NewSessionResponse, type LoadSessionResponse } from "@agentclientprotocol/sdk"
+import manifest from "../../package.json" with { type: "json" }
 import { Stop } from "../core/agents.ts"
 import { check, errorText, redact } from "../shared/safety.ts"
 import type { BrowserEndpoint } from "./browser_config.ts"
@@ -78,7 +79,7 @@ export async function acpTurn(
   const { agent } = connection
   try {
     const init = await agent.request("initialize", {
-      protocolVersion: PROTOCOL_VERSION, clientCapabilities: {}, clientInfo: { name: "agentrick", version: "1.0" },
+      protocolVersion: PROTOCOL_VERSION, clientCapabilities: {}, clientInfo: { name: "agentrick", version: manifest.version },
     })
     check(init.agentCapabilities?.mcpCapabilities?.http, "HTTP MCP를 지원하는 CLI가 필요합니다.")
     const mcpServers = [{

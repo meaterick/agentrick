@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { createInterface } from "node:readline"
 import { z } from "zod"
+import manifest from "../../package.json" with { type: "json" }
 import { directory } from "../core/files.ts"
 import type { Engine } from "../core/engine.ts"
 import type { BrowserEndpoint } from "./browser_config.ts"
@@ -220,7 +221,7 @@ export async function connectCodex(
   }
   try {
     await rpc.call("initialize", {
-      clientInfo: { name: "agentrick", title: "Agentrick", version: "1.8.0" },
+      clientInfo: { name: "agentrick", title: "Agentrick", version: manifest.version },
       capabilities: { experimentalApi: false },
     })
     send({ method: "initialized", params: {} })
