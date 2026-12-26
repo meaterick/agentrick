@@ -81,12 +81,19 @@ export function extractObscura(
     for (const child of el.childNodes) {
       const part = toMd(child, depth + 1)
       if (tag === "tr" && child instanceof Element) cells.push(part.trim().replace(/\|/g, "\\|"))
+      else if (tag === "button" && children && part.trim()) children += " " + part
       else children += part
       if (visited > maxNodes || remaining <= 0) break
     }
     if (tag !== "pre") children = children.replace(/\n{3,}/g, "\n\n")
     if (/^h[1-6]$/.test(tag)) return "\n" + "#".repeat(Number(tag[1])) + " " + children.trim() + "\n\n"
     switch (tag) {
+      case "button": {
+        const label = children.trim().replace(/\s+/g, " ") || el.getAttribute("aria-label")?.trim()
+        const state = el.ariaPressed ?? el.ariaSelected
+        const prefix = state === "true" ? "[x] " : state === "false" ? "[ ] " : ""
+        return label ? "\n" + prefix + label + "\n" : ""
+      }
       case "p": return "\n" + children.trim() + "\n\n"
       case "br": return "\n"
       case "hr": return "\n---\n\n"

@@ -10,6 +10,7 @@ async function verifyObscura(app: ElectronApplication) {
   const html = [
     "<!doctype html><meta charset=utf-8><title>Guide</title>",
     '<base href="https://example.org/"><nav>Menu</nav><main><h1>Guide</h1>',
+    '<button aria-pressed="true">TypeScript<span>7</span></button><button aria-pressed="false">CSS<span>4</span></button>',
     "<pre><code>const ok = true</code></pre>",
     "<table><tr><th>Tool</th><th>Value</th></tr><tr><td>Example</td><td>42</td></tr></table>",
     '<p hidden>hidden note</p><div aria-hidden="true">private note</div>',
@@ -35,6 +36,7 @@ async function verifyObscura(app: ElectronApplication) {
   assert.equal(result.first.nextOffset, 8000)
   assert.equal(result.second.nextOffset, null)
   assert.match(result.first.markdown, /^# Guide/)
+  assert.match(result.first.markdown, /\[x\] TypeScript 7\n+\[ \] CSS 4/)
   assert.match(result.first.markdown, /\x60{3}\nconst ok = true\n\x60{3}/)
   assert.match(result.first.markdown, /\| Tool \| Value \|\n\| --- \| --- \|/)
   assert.match(result.second.markdown, /마지막 링크/)
