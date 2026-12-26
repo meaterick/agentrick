@@ -37,12 +37,14 @@ export interface ProviderToolEvent {
   tool: string
   summary: string
   status: "running" | "done" | "error"
+  preview?: string
 }
 
 export interface ProviderTurnOptions {
   account: WebAccount
   prompt: string
   imagePaths?: string[]
+  browserImage?: string
   cwd?: string
   agentMode?: AgentMode
   effort?: ReasoningEffort

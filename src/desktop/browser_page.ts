@@ -1,0 +1,210 @@
+import { randomUUID } from "node:crypto"
+import { setTimeout as sleep } from "node:timers/promises"
+import { BrowserWindow, session } from "electron"
+import { check, redact } from "../shared/safety.ts"
+import { browserUrl, type BrowserAction, type BrowserFactory, type BrowserSnapshot } from "./browser.ts"
+
+type Confirm = (request: { title: string; detail: string; signal: AbortSignal }) => Promise<boolean>
+
+// A hidden window may not paint its new layout immediately after a resize.
+async function waitForLayout() {
+  const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+  const ready = async () => {
+    await document.fonts.ready
+    await frame()
+    const animations = document.getAnimations().filter((a) =>
+      a.playState === "running" && Number(a.effect?.getComputedTiming().endTime) <= 1500,
+    )
+    await Promise.allSettled(animations.map((a) => a.finished))
+    await frame()
+  }
+  await Promise.race([ready(), new Promise((resolve) => setTimeout(resolve, 1600))])
+}
+
+// This fixed function runs in an isolated Chromium world. The model can only select a numbered control.
+function inspectDocument() {
+  const controls: { ref: number; label: string; href?: string; selected?: boolean }[] = []
+  const nodes: HTMLElement[] = []
+  const inView = (node: Element) => {
+    const box = node.getBoundingClientRect()
+    return box.bottom > 0 && box.top < innerHeight && box.right > 0 && box.left < innerWidth
+  }
+  const buttons = Array.from(document.querySelectorAll<HTMLElement>("a[href],button,[role=button],[role=tab]"))
+  const visible = buttons.filter(inView)
+  for (const node of visible.length ? visible : buttons) {
+    if (nodes.length >= 40) break
+    if (!node.checkVisibility({ visibilityProperty: true }) || node.matches(":disabled,[aria-disabled=true]")) continue
+    if (node.closest("form") || node.hasAttribute("download")) continue
+    if (node instanceof HTMLAnchorElement && node.origin !== location.origin) continue
+    const label = (node.getAttribute("aria-label") || node.innerText || node.title).trim().slice(0, 100)
+    if (!label) continue
+    const href = node instanceof HTMLAnchorElement ? node.href : undefined
+    if (href && href.length > 512) continue
+    const state = node.ariaPressed ?? node.ariaSelected ?? node.ariaExpanded
+    controls.push({ ref: nodes.push(node), label, href, selected: state == null ? undefined : state === "true" })
+  }
+  const state = window as Window & { clickControl?: (ref: number) => boolean }
+  state.clickControl = (ref) => {
+    const node = nodes[ref - 1]
+    if (!node?.isConnected || !node.checkVisibility() || node.closest("form")) return false
+    const label = (node.getAttribute("aria-label") || node.innerText || node.title).trim().slice(0, 100)
+    const href = node instanceof HTMLAnchorElement ? node.href : undefined
+    if (label !== controls[ref - 1].label || href !== controls[ref - 1].href || node.hasAttribute("download")) return false
+    node.scrollIntoView({ block: "nearest", behavior: "instant" })
+    const box = node.getBoundingClientRect()
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+    if (!hit || !node.contains(hit)) return false
+    node.click()
+    return true
+  }
+  const visibleText = Array.from(document.querySelectorAll<HTMLElement>("h1,h2,h3,p,li,figcaption,pre,td"))
+    .filter((node) => inView(node) && node.checkVisibility()).slice(0, 60)
+    .map((node) => node.innerText.trim()).filter(Boolean).join("\n")
+  return {
+    title: document.title.slice(0, 160),
+    path: location.pathname.slice(0, 256),
+    viewport: [innerWidth, innerHeight],
+    overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+    scrollY,
+    controls,
+    text: (visibleText || document.body?.innerText || "").slice(0, 3400),
+  }
+}
+
+export function electronBrowser(confirm: Confirm): BrowserFactory {
+  return (account, signal) => {
+    let page: BrowserWindow | undefined
+    let origin = ""
+    let controls: ReturnType<typeof inspectDocument>["controls"] = []
+    let errors = 0
+    let blocked = 0
+    const close = () => {
+      signal.removeEventListener("abort", close)
+      if (page && !page.isDestroyed()) page.destroy()
+      page = undefined
+    }
+    signal.addEventListener("abort", close, { once: true })
+
+    function createPage(site: string) {
+      const isolated = session.fromPartition("browser-" + randomUUID(), { cache: false })
+      isolated.setPermissionRequestHandler((_contents, _permission, reply) => reply(false))
+      isolated.setPermissionCheckHandler(() => false)
+      isolated.on("will-download", (event) => event.preventDefault())
+      // Enforce the approved origin for every request, including redirects and subresources.
+      isolated.webRequest.onBeforeRequest(({ url, method, resourceType }, reply) => {
+        const target = URL.parse(url)
+        const sameSite = target?.origin === site && !target.username && !target.password &&
+          (target.protocol === "https:" || target.protocol === "http:")
+        const inlineImage = resourceType === "image" && target?.protocol === "data:"
+        const allow = (sameSite || inlineImage) && ["GET", "HEAD"].includes(method) && resourceType !== "subFrame"
+        if (!allow) blocked++
+        reply({ cancel: !allow })
+      })
+      const win = new BrowserWindow({
+        show: false, width: 1280, height: 800, useContentSize: true,
+        webPreferences: {
+          session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false,
+          webviewTag: false, devTools: false, backgroundThrottling: false, disableDialogs: true, offscreen: true,
+        },
+      })
+      win.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
+      win.webContents.on("will-frame-navigate", (event) => {
+        const url = URL.parse(event.url)
+        if (!event.isMainFrame || url?.origin !== site || !["https:", "http:"].includes(url.protocol))
+          event.preventDefault()
+      })
+      win.once("closed", () => {
+        isolated.webRequest.onBeforeRequest(null)
+        void isolated.clearStorageData().catch(() => {})
+      })
+      win.webContents.on("console-message", (details) => {
+        if (details.level === "error") errors++
+      })
+      win.webContents.setAudioMuted(true)
+      return win
+    }
+
+    async function approve(title: string, target: string) {
+      const detail = redact([
+        "AI 브라우저 · " + account, target,
+        "페이지 내용은 선택한 AI에 전송되며 화면 캡처가 대화에 저장됩니다.",
+        "개인 브라우저와 분리된 세션에서 실행합니다.",
+      ].join("\n")).replace(/[\u0000\u202a-\u202e\u2066-\u2069]/g, "")
+      check(await confirm({ title, detail, signal }), "브라우저 요청을 거절했습니다.")
+      signal.throwIfAborted()
+    }
+
+    async function run(action: BrowserAction): Promise<BrowserSnapshot> {
+      signal.throwIfAborted()
+      if (action.action === "open") {
+        const target = browserUrl(action.url)
+        await approve("이 페이지를 열고 AI에 전달할까요?", target.href)
+        if (origin !== target.origin || !page) {
+          page?.destroy()
+          origin = target.origin
+          page = createPage(origin)
+        }
+        errors = blocked = 0
+      }
+      check(page && !page.isDestroyed(), "먼저 검증할 페이지를 열어 주세요.")
+      const win = page
+      const contents = win.webContents
+      if (action.action === "click") {
+        const control = controls.find((item) => item.ref === action.ref)
+        check(control, "현재 페이지에 없는 버튼입니다.")
+        await approve("이 항목을 클릭할까요?", (control.href ?? origin) + "\n" + control.label)
+      }
+      const evaluate = (code: string) => contents.executeJavaScriptInIsolatedWorld(1001, [{ code }])
+      const inspect = async () => {
+        switch (action.action) {
+          case "open":
+            await win.loadURL(action.url)
+            break
+          case "viewport":
+            win.setContentSize(action.width, action.height)
+            break
+          case "scroll":
+            await evaluate("window.scrollBy(0, innerHeight * " + (action.direction === "up" ? "-0.8" : "0.8") + ")")
+            break
+          case "click":
+            check(await evaluate("window.clickControl?.(" + action.ref + ")"), "화면이 바뀌어 클릭을 취소했습니다.")
+            break
+        }
+        await sleep(300, undefined, { signal })
+        await evaluate("(" + waitForLayout.toString() + ")()")
+        const snapshot: ReturnType<typeof inspectDocument> = await evaluate("(" + inspectDocument.toString() + ")()")
+        check(new URL(contents.getURL()).origin === origin, "승인한 사이트에서 벗어났습니다.")
+        controls = snapshot.controls
+        const shot = await contents.capturePage()
+        let image: string | undefined
+        if (!shot.isEmpty()) {
+          const preview = shot.getSize().width > 1050 ? shot.resize({ width: 1050 }) : shot
+          let jpeg = preview.toJPEG(70)
+          if (jpeg.length >= 250_000) jpeg = preview.resize({ width: Math.min(650, preview.getSize().width) }).toJPEG(55)
+          if (jpeg.length < 250_000) image = "data:image/jpeg;base64," + jpeg.toString("base64")
+        }
+        const summary = [
+          origin, snapshot.viewport.join("×"), "가로 넘침 " + snapshot.overflowX + "px",
+          "콘솔 오류 " + errors, blocked ? "차단된 요청 " + blocked : "",
+        ].filter(Boolean).join(" · ")
+        return {
+          summary,
+          text: JSON.stringify({ origin, errors, blocked, ...snapshot, controls: controls.map(({ ref, label, selected }) => ({ ref, label, selected })) }),
+          image,
+        }
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([
+          inspect(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("브라우저 응답 시간이 초과됐습니다.")), 20_000)
+          }),
+        ])
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    return { run, close }
+  }
+}

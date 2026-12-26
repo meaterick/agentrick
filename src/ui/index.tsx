@@ -61,6 +61,7 @@ import { catalog } from "../shared/profiles.ts"
 import { call, IconButton, message, type Panel } from "./common.tsx"
 import { Accounts, ServiceMark, SubmitCloud, TaskLink } from "./cloud.tsx"
 import {
+  browserRestriction,
   providers,
   type AccountStatus,
   type AgentMode,
@@ -657,7 +658,20 @@ function App() {
     })
   }
 
+  function prepareBrowser(draft = "") {
+    if (!overview || !inAppAi || overview.remote) {
+      showToast("데스크톱에서 AI를 직접 연결하거나 자동 전환을 선택하세요.")
+      return
+    }
+    const blocked = browserRestriction(overview.failover)
+    if (blocked) return showToast(blocked)
+    updateText("/browser " + draft.replace(/^\/browser\s*/i, ""))
+    prompt.current?.focus()
+    showToast("주소와 확인할 내용을 적어 주세요. 예시  /browser http://localhost:5173 모바일 화면 확인")
+  }
+
   const baseCommands: Record<string, [string, () => void]> = {
+    "/browser": ["AI 브라우저 검사 · 주소와 요청 입력", () => prepareBrowser()],
     "/login": ["계정 연결", () => openAccounts()],
     "/auto": ["통합 자동 전환 및 4대 AI 원클릭 허브", () => openAccounts("auto")],
     "/settings": ["환경 설정 (자동화·실행 모드·확장·보안·원격)", () => setPanel("settings")],
@@ -768,6 +782,10 @@ function App() {
   function send() {
     if (!text.trim() || !sessionId || !loaded || confirmWrite) return
     const trimmed = text.trim()
+    if (/^\/browser\s/i.test(trimmed) && (!inAppAi || overview?.remote || browserRestriction(overview?.failover ?? {}))) {
+      prepareBrowser(trimmed)
+      return
+    }
     if (trimmed.startsWith("/remember ")) {
       const memText = trimmed.slice("/remember ".length).trim()
       if (memText && session) {
@@ -1446,6 +1464,7 @@ function App() {
                     busy={busy}
                     onSelectMode={(nextMode) => patchFailover({ agentMode: nextMode })}
                     onAttachImage={() => imageInputRef.current?.click()}
+                    onBrowser={() => prepareBrowser(text)}
                     onOpenFiles={() => setPanel("files")}
                     onShowFolder={() => void attempt(() => call("show_folder", session.resource))}
                     onToggleSlash={() => {

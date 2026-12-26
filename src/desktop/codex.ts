@@ -847,6 +847,7 @@ export class Subscriptions {
                 input: [
                   { type: "text", text: clean(options.prompt), text_elements: [] },
                   ...(options.imagePaths ?? []).map((path) => ({ type: "localImage", path })),
+                  ...(options.browserImage ? [{ type: "image", url: options.browserImage }] : []),
                 ],
                 ...approval,
                 sandboxPolicy,

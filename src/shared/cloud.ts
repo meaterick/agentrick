@@ -154,6 +154,7 @@ export interface FailoverConfig {
   agentMode?: AgentMode
   effort?: ReasoningEffort
   webSearch?: boolean
+  browserTools?: boolean
   inheritHostConfig?: boolean
   models?: Partial<Record<Provider, string>>
   autoDetectOnStart?: boolean
@@ -171,6 +172,11 @@ export interface QuickConnectResult {
   status: Subscription
   created: boolean
   activatedSession?: boolean
+}
+export function browserRestriction(config: Pick<FailoverConfig, "agentMode" | "securityPolicy">) {
+  if (config.agentMode === "chat") return "텍스트 대화에서는 브라우저를 사용할 수 없습니다."
+  if (config.securityPolicy?.networkAccess === "deny") return "보안 설정에서 인터넷 접근이 차단되어 있습니다."
+  return ""
 }
 export interface AutoSyncResult {
   added: WebAccount[]

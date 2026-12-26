@@ -2394,6 +2394,35 @@ dialog.wide {
   border-radius: 12px;
   background: color-mix(in srgb, var(--elevated) 42%, transparent);
 }
+.browser-capture {
+  margin: 10px 0;
+  color: var(--tone);
+  font-size: 12px;
+}
+.browser-capture img {
+  display: block;
+  margin: 8px auto;
+  max-width: 100%;
+  max-height: min(420px, 45vh);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+}
+.browser-capture div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.browser-capture button {
+  padding: 5px 8px;
+  color: var(--tone);
+  border-radius: 6px;
+}
+.browser-capture button[aria-pressed="true"],
+.browser-capture button:hover {
+  background: var(--focus-bg);
+  color: var(--foreground);
+}
 .tool-step {
   display: flex;
   align-items: center;

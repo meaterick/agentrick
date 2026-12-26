@@ -52,6 +52,11 @@ function lines(events: Entry[]) {
     if (kind === "agent_tool") {
       const prev = result.at(-1)
       if (prev && prev.entry.kind === "agent_tool_group" && prev.entry.run === entry.run) {
+        const last = prev.tools!.at(-1)?.body
+        if (last?.status === "running" && last.tool === body.tool && last.attempt === body.attempt &&
+            body.status !== "running" && (body.tool === "브라우저" || last.summary === body.summary)) {
+          prev.tools!.pop()
+        }
         prev.tools!.push(entry)
         continue
       }
@@ -360,6 +365,7 @@ function EventLine({
             )
           })}
         </div>
+        <BrowserCaptures tools={tools} />
       </details>
     )
   }
@@ -437,6 +443,28 @@ function EventLine({
       </summary>
       <pre>{JSON.stringify(body, null, 2)}</pre>
     </details>
+  )
+}
+
+function BrowserCaptures({ tools }: { tools: Entry[] }) {
+  const [selected, select] = useState<number>()
+  const captures = tools.filter(({ body }) =>
+    typeof body.preview === "string" && body.preview.startsWith("data:image/jpeg;base64,"),
+  )
+  const current = captures.find((item) => item.seq === selected) ?? captures.at(-1)
+  if (!current) return null
+  return (
+    <figure className="browser-capture">
+      <figcaption>{String(current.body.summary)}</figcaption>
+      <img src={String(current.body.preview)} alt="AI 브라우저 검사 화면" loading="lazy" />
+      {captures.length > 1 && <div>
+        {captures.map(({ seq, body }, index) => (
+          <button key={seq} type="button" aria-pressed={seq === current.seq} onClick={() => select(seq)}>
+            {index + 1}. {String(body.summary).split(" · ")[0]}
+          </button>
+        ))}
+      </div>}
+    </figure>
   )
 }
 

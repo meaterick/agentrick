@@ -5,6 +5,7 @@ import {
   ChevronRight,
   FolderOpen,
   GitFork,
+  Globe,
   ImagePlus,
   Minimize2,
   Paperclip,
@@ -77,6 +78,7 @@ export function PlusMenuPopover({
   busy,
   onSelectMode,
   onAttachImage,
+  onBrowser,
   onOpenFiles,
   onShowFolder,
   onToggleSlash,
@@ -90,6 +92,7 @@ export function PlusMenuPopover({
   busy: boolean
   onSelectMode: (mode: AgentMode) => void
   onAttachImage: () => void
+  onBrowser: () => void
   onOpenFiles: () => void
   onShowFolder: () => void
   onToggleSlash: () => void
@@ -114,6 +117,14 @@ export function PlusMenuPopover({
         <ImagePlus size={15} />
         <span className="menu-label">이미지 · 스크린샷 첨부</span>
         <kbd>Ctrl+V</kbd>
+      </button>
+      <button type="button" role="menuitem" onClick={() => {
+        onClose()
+        onBrowser()
+      }}>
+        <Globe size={15} />
+        <span className="menu-label">AI 브라우저 검사</span>
+        <kbd>/browser</kbd>
       </button>
       <button
         type="button"

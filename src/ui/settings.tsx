@@ -532,6 +532,12 @@ export function Settings({
                     onChange={(v) => void saveAutoConfig({ ...config, webSearch: v })}
                   />
                   <ToggleSwitch
+                    label="모든 AI 대화에서 브라우저 검사 도구 제공"
+                    description="끄면 /browser 요청에서만 사용합니다. 페이지 열기와 클릭은 직접 승인합니다. 화면 확인 과정에서 AI 사용량이 추가될 수 있습니다."
+                    checked={config.browserTools === true}
+                    onChange={(v) => void saveAutoConfig({ ...config, browserTools: v })}
+                  />
+                  <ToggleSwitch
                     label="텍스트 전용 모드에서 승인 파일 내용 프롬프트에 직접 포함"
                     description="기본 꺼짐(= 추가 토큰 오버헤드 0). 텍스트만 모드에서 파일 참고가 필요할 때만 켜세요."
                     checked={config.includeFiles}
