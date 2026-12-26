@@ -532,9 +532,9 @@ export function Settings({
                     onChange={(v) => void saveAutoConfig({ ...config, webSearch: v })}
                   />
                   <ToggleSwitch
-                    label="모든 AI 대화에서 브라우저 검사 도구 제공"
-                    description="끄면 /browser 요청에서만 사용합니다. 페이지 열기와 클릭은 직접 승인합니다. 화면 확인 과정에서 AI 사용량이 추가될 수 있습니다."
-                    checked={config.browserTools === true}
+                    label="AI가 대화 중 브라우저 사용"
+                    description="필요할 때 AI가 직접 화면을 읽고 조작합니다. 페이지 열기와 클릭, 입력은 직접 승인합니다. 끄면 /browser 요청에서만 사용할 수 있습니다."
+                    checked={config.browserTools !== false}
                     onChange={(v) => void saveAutoConfig({ ...config, browserTools: v })}
                   />
                   <ToggleSwitch

@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { createInterface } from "node:readline"
+import { claudeBrowserConfig, type BrowserEndpoint } from "./browser_config.ts"
+import { acpTurn } from "./acp.ts"
 import { Stop } from "../core/agents.ts"
 import { directory } from "../core/files.ts"
 import type { Store } from "../core/store.ts"
@@ -44,7 +46,8 @@ export interface ProviderTurnOptions {
   account: WebAccount
   prompt: string
   imagePaths?: string[]
-  browserImage?: string
+  browserMcp?: BrowserEndpoint
+  confirmAction?: (request: { title: string; detail: string; signal: AbortSignal }) => Promise<boolean>
   cwd?: string
   agentMode?: AgentMode
   effort?: ReasoningEffort
@@ -1405,7 +1408,9 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     let usage: TokenUsage | undefined
     const redactor = createRedactingStream(options.onDelta)
 
+    let dispose: (() => void) | undefined
     try {
+      if (options.browserMcp) dispose = claudeBrowserConfig(args, options.browserMcp)
       const { code, stderr } = await this.stream(binary, args, {
         cwd,
         env: claudeEnv(configDir, mode === "chat"),
@@ -1428,7 +1433,10 @@ export class ClaudeCliAdapter implements ProviderAdapter {
             if (!redactor.push(ev.text)) controller.abort(new Stop("failure", "응답이 너무 깁니다."))
           } else if (ev.kind === "assistant") {
             if (ev.tools?.length) {
-              for (const toolEv of ev.tools) options.onTool?.(toolEv)
+              for (const toolEv of ev.tools) {
+                if (options.browserMcp && toolEv.tool.startsWith("mcp__agentrick__browser_")) continue
+                options.onTool?.(toolEv)
+              }
             }
             if (!sawDelta && ev.text) {
               sawAssistant = true
@@ -1497,6 +1505,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       throw err
     } finally {
       options.signal.removeEventListener("abort", onAbort)
+      dispose?.()
     }
   }
 }
@@ -1818,9 +1827,14 @@ export class GeminiCliAdapter implements ProviderAdapter {
     const parseLine = found.flavor === "agy" ? parseAgyStreamLine : parseGeminiStreamLine
 
     try {
+      const env = geminiEnv(found.flavor === "agy" ? undefined : homeDir, true)
+      if (options.browserMcp) {
+        const result = await acpTurn(found.flavor, found.binary, cwd, env, options, options.browserMcp, identity)
+        if (result) return result
+      }
       const { code, stderr } = await this.stream(found.binary, args, {
         cwd,
-        env: geminiEnv(found.flavor === "agy" ? undefined : homeDir, true),
+        env,
         signal: controller.signal,
         stdin: options.prompt,
         onLine: (line) => {
@@ -2024,6 +2038,10 @@ export class CommandCodeCliAdapter implements ProviderAdapter {
     const redactor = createRedactingStream(options.onDelta)
 
     try {
+      if (options.browserMcp) {
+        const result = await acpTurn("command", binary, cwd, commandCodeEnv(true), options, options.browserMcp, identity)
+        if (result) return result
+      }
       const { code, stderr } = await this.stream(binary, args, {
         cwd,
         env: commandCodeEnv(true),

@@ -68,7 +68,9 @@
     }
   },
   "devDependencies": {
+    "@agentclientprotocol/sdk": "2.16.1",
     "@fontsource-variable/pretendard": "^5.2.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "@openai/codex": "0.180.0",
     "@types/node": "^24.10.0",
     "@types/react": "^19.2.0",

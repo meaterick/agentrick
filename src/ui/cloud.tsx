@@ -905,7 +905,7 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                   <summary>고급 도구 · 워크스페이스 MCP · Remote Control · 네이티브 터미널</summary>
                   <div className="capabilities-panel compact">
                     <div className="cap-muted">
-                      AI 브라우저 · {browserRestriction(config) || (config.browserTools ? "일반 대화에서 사용 가능" : "/browser 요청에서 사용 가능")}
+                      AI 브라우저 · {browserRestriction(config) || (config.browserTools !== false ? "일반 대화에서 사용 가능" : "/browser 요청에서 사용 가능")}
                     </div>
                     {(Object.keys(caps.clis) as Provider[]).map((key) => {
                       const cli = caps.clis[key]

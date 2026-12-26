@@ -91,7 +91,7 @@ export class Runtime implements Operations {
       agentMode: saved?.agentMode ?? ("auto" as const),
       effort: saved?.effort ?? ("" as const),
       webSearch: saved?.webSearch ?? true,
-      browserTools: saved?.browserTools === true,
+      browserTools: saved?.browserTools !== false,
       inheritHostConfig: saved?.inheritHostConfig ?? true,
       models: saved?.models ?? {},
       autoDetectOnStart: saved?.autoDetectOnStart ?? true,

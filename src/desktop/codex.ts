@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process"
+import { EventEmitter, once } from "node:events"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
@@ -6,6 +7,7 @@ import { createInterface } from "node:readline"
 import { z } from "zod"
 import { directory } from "../core/files.ts"
 import type { Engine } from "../core/engine.ts"
+import type { BrowserEndpoint } from "./browser_config.ts"
 import { Stop } from "../core/agents.ts"
 import { uid, type Store } from "../core/store.ts"
 import { MODEL_ID_PATTERN, taskLink, type ModelOption, type Subscription, type TokenUsage } from "../shared/cloud.ts"
@@ -57,6 +59,7 @@ export async function connectCodex(
   home: string,
   signal: AbortSignal,
   agentCapable = false,
+  browser?: BrowserEndpoint,
 ): Promise<Rpc> {
   signal.throwIfAborted()
   const cwd = path.join(home, "chat")
@@ -98,11 +101,17 @@ export async function connectCodex(
     const configured = /^\s*(?:\[windows\]|windows\.sandbox\s*=|(?:elevated_|experimental_)windows_sandbox\s*=)/m
     if (!configured.test(readFileSync(config, "utf8"))) settings.push('windows.sandbox="unelevated"')
   }
+  const env = codexEnv(home)
+  if (agentCapable && browser) {
+    env.AGENTRICK_BROWSER_TOKEN = browser.token
+    settings.push('mcp_servers.agentrick={url=' + JSON.stringify(browser.url) +
+      ',bearer_token_env_var="AGENTRICK_BROWSER_TOKEN",tool_timeout_sec=120}')
+  }
   const child = spawn(
     executable,
     ["app-server", "--listen", "stdio://", ...settings.flatMap((s) => ["-c", s])],
     {
-      env: codexEnv(home),
+      env,
       cwd: workingDirectory,
       shell: false,
       windowsHide: true,
@@ -320,7 +329,7 @@ export function runCodexCloud(executable: string): CloudCli {
       child.stdin?.end(prompt)
     })
 }
-type Factory = (home: string, signal: AbortSignal, agentCapable?: boolean) => Promise<Rpc>
+type Factory = (home: string, signal: AbortSignal, agentCapable?: boolean, browser?: BrowserEndpoint) => Promise<Rpc>
 export class Subscriptions {
   private cloud?: CloudCli
   private confirmAction?: ConfirmCodexAction
@@ -328,6 +337,7 @@ export class Subscriptions {
   private store: Store
   private root: string
   private active = new Map<string, AbortController>()
+  private probes = new Map<string, EventEmitter>()
   private identities = new Map<string, string>()
   private authorize: (id: string, url: string) => Promise<void>
   constructor(
@@ -353,23 +363,29 @@ export class Subscriptions {
     task: (rpc: Rpc, home: string, signal: AbortSignal) => Promise<T>,
     timeout: number,
     signal?: AbortSignal,
-    agentCapable = false,
+    opts?: { agentCapable?: boolean; browser?: BrowserEndpoint; probe?: boolean; turn?: boolean },
   ) {
     check(
       /^[a-f0-9]{32}$/.test(key) && this.store.get("accounts", key).provider === "codex",
       "Codex 계정을 선택하세요.",
     )
+    // A background quota refresh can start just as the user sends a message.
+    // Wait only for status reads. Never queue a second turn or race a login/logout.
+    const pending = opts?.turn && this.probes.get(key)
+    if (pending) await once(pending, "complete", { signal })
     check(!this.active.has(key), "이 계정에서 진행 중인 요청을 먼저 마치세요.")
     const controller = new AbortController()
     const abort = () => controller.abort(signal?.reason)
     signal?.throwIfAborted()
     signal?.addEventListener("abort", abort, { once: true })
     this.active.set(key, controller)
+    const probe = opts?.probe && new EventEmitter()
+    if (probe) this.probes.set(key, probe)
     const timer = setTimeout(() => controller.abort(new Error("Codex 응답 시간이 초과되었습니다.")), timeout)
     let rpc: Rpc | undefined
     try {
       const home = path.join(this.root, "codex", key)
-      rpc = await this.create(home, controller.signal, agentCapable)
+      rpc = await this.create(home, controller.signal, opts?.agentCapable ?? false, opts?.browser)
       return await task(rpc, home, controller.signal)
     } catch (e) {
       if (controller.signal.aborted) throw controller.signal.reason
@@ -378,8 +394,15 @@ export class Subscriptions {
     } finally {
       clearTimeout(timer)
       signal?.removeEventListener("abort", abort)
-      await rpc?.close()
-      this.active.delete(key)
+      try {
+        await rpc?.close()
+      } finally {
+        this.active.delete(key)
+        if (probe) {
+          this.probes.delete(key)
+          probe.emit("complete")
+        }
+      }
     }
   }
   close() {
@@ -463,6 +486,8 @@ export class Subscriptions {
         return status
       },
       action === "login" ? 180000 : 30000,
+      undefined,
+      { probe: action === "status" },
     )
   }
   async submit(sessionId: string, key: string, environment: string, branch: string, value: string) {
@@ -621,6 +646,7 @@ export class Subscriptions {
       },
       600000,
       signal,
+      { turn: true },
     )
   }
   asAdapter(): ProviderAdapter {
@@ -638,6 +664,7 @@ export class Subscriptions {
           },
           30000,
           signal,
+          { probe: true },
         ),
       login: async (account, signal) =>
         this.run(
@@ -804,6 +831,7 @@ export class Subscriptions {
                   })
                 } else if (itemType === "mcpToolCall") {
                   const server = typeof item.server === "string" ? item.server : "mcp"
+                  if (options.browserMcp && server === "agentrick") return
                   const tool = typeof item.tool === "string" ? item.tool : "tool"
                   options.onTool?.({ tool: `MCP:${server}`, summary: tool, status: itemStatus })
                 } else if (itemType === "webSearch") {
@@ -847,7 +875,6 @@ export class Subscriptions {
                 input: [
                   { type: "text", text: clean(options.prompt), text_elements: [] },
                   ...(options.imagePaths ?? []).map((path) => ({ type: "localImage", path })),
-                  ...(options.browserImage ? [{ type: "image", url: options.browserImage }] : []),
                 ],
                 ...approval,
                 sandboxPolicy,
@@ -868,7 +895,7 @@ export class Subscriptions {
           },
           600000,
           options.signal,
-          mode !== "chat",
+          { turn: true, agentCapable: mode !== "chat", browser: options.browserMcp },
         )
       },
       listModels: (signal, accountId) => this.listModels(signal, accountId),

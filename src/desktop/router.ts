@@ -75,6 +75,7 @@ const EFFORT_LEVELS = new Set<ReasoningEffort>(["", "low", "medium", "high", "ma
 
 export interface RouterOptions {
   createBrowser?: BrowserFactory
+  confirmAction?: ProviderTurnOptions["confirmAction"]
   claude?: ProviderAdapter
   gemini?: ProviderAdapter
   command?: ProviderAdapter
@@ -99,6 +100,7 @@ export class ProviderRouter {
   private remoteControl = new RemoteControlManager()
   private codexBinary?: string
   private createBrowser?: BrowserFactory
+  private confirmAction?: ProviderTurnOptions["confirmAction"]
   private defaultBrowser: () => Browser
   private retryDelayMs: number
   private confirmInstall?: (spec: CliInstallSpec) => Promise<boolean>
@@ -110,6 +112,7 @@ export class ProviderRouter {
     this.codex = codex
     this.codexBinary = opts?.codexBinary
     this.createBrowser = opts?.createBrowser
+    this.confirmAction = opts?.confirmAction
     this.adapters = {
       codex: opts?.codexAdapter ?? codex.asAdapter(),
       claude: opts?.claude ?? new ClaudeCliAdapter(runtime.store, runtime.data, { openUrl: opts?.openUrl }),
@@ -748,9 +751,10 @@ export class ProviderRouter {
     if (explicitBrowser && (browserBlock || !this.createBrowser)) {
       throw new Stop("policy", browserBlock || "브라우저는 데스크톱 앱에서 사용할 수 있습니다.")
     }
-    const browser = !browserBlock && (explicitBrowser || config.browserTools) ? this.createBrowser : undefined
-    const requestText = explicitBrowser ? job.prompt!.replace(/^\/browser\s*/i, "") : job.prompt ?? ""
-    const initialUrl = explicitBrowser ? requestText.match(/^https?:\/\/\S+/i)?.[0] : undefined
+    const browser = !browserBlock && (explicitBrowser || config.browserTools !== false) ? this.createBrowser : undefined
+    const requestText = explicitBrowser
+      ? "Agentrick 브라우저 도구로 확인해 주세요.\n" + job.prompt!.replace(/^\/browser\s*/i, "")
+      : job.prompt ?? ""
     const allowWebSearch =
       config.securityPolicy?.networkAccess === "deny" ? false : config.webSearch
 
@@ -962,6 +966,7 @@ export class ProviderRouter {
             prompt: finalPrompt,
             imagePaths: account.provider === "codex" ? images?.map((image) => image.path) : undefined,
             cwd: isAgentMode ? workspaceRoot : undefined,
+            confirmAction: this.confirmAction,
             agentMode: effectiveMode,
             effort: config.effort,
             model: selectedModel,
@@ -1022,7 +1027,7 @@ export class ProviderRouter {
             },
           }
           const result = browser
-            ? await runBrowserTurn(adapter, turn, browser, initialUrl)
+            ? await runBrowserTurn(adapter, turn, browser)
             : await adapter.turn(turn)
 
           // Success! Clear stale cooldown, persist native session, usage telemetry & active account.

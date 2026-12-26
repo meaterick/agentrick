@@ -23,38 +23,65 @@ async function waitForLayout() {
 
 // This fixed function runs in an isolated Chromium world. The model can only select a numbered control.
 function inspectDocument() {
-  const controls: { ref: number; label: string; href?: string; selected?: boolean }[] = []
+  type Control = { ref: number; label: string; href?: string; selected?: boolean; input?: boolean; search?: boolean }
+  const controls: Control[] = []
   const nodes: HTMLElement[] = []
   const inView = (node: Element) => {
     const box = node.getBoundingClientRect()
     return box.bottom > 0 && box.top < innerHeight && box.right > 0 && box.left < innerWidth
   }
-  const buttons = Array.from(document.querySelectorAll<HTMLElement>("a[href],button,[role=button],[role=tab]"))
-  const visible = buttons.filter(inView)
-  for (const node of visible.length ? visible : buttons) {
-    if (nodes.length >= 40) break
-    if (!node.checkVisibility({ visibilityProperty: true }) || node.matches(":disabled,[aria-disabled=true]")) continue
-    if (node.closest("form") || node.hasAttribute("download")) continue
-    if (node instanceof HTMLAnchorElement && node.origin !== location.origin) continue
-    const label = (node.getAttribute("aria-label") || node.innerText || node.title).trim().slice(0, 100)
-    if (!label) continue
+  const describe = (node: HTMLElement, ref: number): Control | undefined => {
+    if (!node.checkVisibility({ visibilityProperty: true }) || node.matches(":disabled,[aria-disabled=true],[download]")) return
+    const input = node instanceof HTMLInputElement ? node : undefined
+    const label = (node.getAttribute("aria-label") || input?.labels?.[0]?.innerText ||
+      input?.placeholder || node.innerText || node.title || input?.name || "").trim().slice(0, 100)
+    if (!label) return
+    if (input) {
+      if (!["text", "search"].includes(input.type) || input.readOnly) return
+      if (input.autocomplete && !["on", "off"].includes(input.autocomplete)) return
+      if (/pass(word|code)?|pin\b|otp|token|secret|card|credit|cvv|비밀번호|인증번호|카드/i.test([input.id, input.name, label].join(" "))) return
+      const form = input.form
+      const search = !!form && form.method === "get" && URL.parse(form.action)?.origin === location.origin &&
+        (!form.target || form.target === "_self") && (input.type === "search" || form.role === "search")
+      return { ref, label, input: true, search }
+    }
+    if (node.closest("form") || (node instanceof HTMLButtonElement && node.form)) return
     const href = node instanceof HTMLAnchorElement ? node.href : undefined
-    if (href && href.length > 512) continue
+    if (href && (href.length > 512 || !/^https?:\/\//i.test(href))) return
     const state = node.ariaPressed ?? node.ariaSelected ?? node.ariaExpanded
-    controls.push({ ref: nodes.push(node), label, href, selected: state == null ? undefined : state === "true" })
+    return { ref, label, href, selected: state == null ? undefined : state === "true" }
   }
-  const state = window as Window & { clickControl?: (ref: number) => boolean }
-  state.clickControl = (ref) => {
+  for (const node of document.querySelectorAll<HTMLElement>("a[href],button,[role=button],[role=tab],input")) {
+    if (nodes.length >= 40) break
+    if (!inView(node)) continue
+    const info = describe(node, nodes.length + 1)
+    if (!info) continue
+    nodes.push(node)
+    controls.push(info)
+  }
+  const state = window as Window & { useControl?: (ref: number, value?: string, submit?: boolean) => boolean }
+  state.useControl = (ref, value, submit) => {
     const node = nodes[ref - 1]
-    if (!node?.isConnected || !node.checkVisibility() || node.closest("form")) return false
-    const label = (node.getAttribute("aria-label") || node.innerText || node.title).trim().slice(0, 100)
-    const href = node instanceof HTMLAnchorElement ? node.href : undefined
-    if (label !== controls[ref - 1].label || href !== controls[ref - 1].href || node.hasAttribute("download")) return false
+    const saved = controls[ref - 1]
+    if (!node?.isConnected || JSON.stringify(describe(node, ref)) !== JSON.stringify(saved)) return false
     node.scrollIntoView({ block: "nearest", behavior: "instant" })
     const box = node.getBoundingClientRect()
     const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
     if (!hit || !node.contains(hit)) return false
-    node.click()
+    if (node instanceof HTMLInputElement) {
+      if (value === undefined || (submit && !saved.search)) return false
+      node.focus()
+      node.value = value
+      node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }))
+      node.dispatchEvent(new Event("change", { bubbles: true }))
+      if (submit) {
+        if (!node.isConnected || !node.form || !describe(node, ref)?.search) return false
+        node.form.requestSubmit()
+      }
+    } else {
+      if (value !== undefined) return false
+      node.click()
+    }
     return true
   }
   const visibleText = Array.from(document.querySelectorAll<HTMLElement>("h1,h2,h3,p,li,figcaption,pre,td"))
@@ -136,6 +163,10 @@ export function electronBrowser(confirm: Confirm): BrowserFactory {
 
     async function run(action: BrowserAction): Promise<BrowserSnapshot> {
       signal.throwIfAborted()
+      if (action.action === "click") {
+        const link = controls.find((item) => item.ref === action.ref)?.href
+        if (link && browserUrl(link).origin !== origin) return run({ action: "open", url: link })
+      }
       if (action.action === "open") {
         const target = browserUrl(action.url)
         await approve("이 페이지를 열고 AI에 전달할까요?", target.href)
@@ -144,15 +175,23 @@ export function electronBrowser(confirm: Confirm): BrowserFactory {
           origin = target.origin
           page = createPage(origin)
         }
+        controls = []
         errors = blocked = 0
       }
-      check(page && !page.isDestroyed(), "먼저 검증할 페이지를 열어 주세요.")
+      check(page && !page.isDestroyed(), "먼저 browser_open으로 페이지를 열어 주세요.")
       const win = page
       const contents = win.webContents
-      if (action.action === "click") {
+      if (action.action === "click" || action.action === "fill") {
         const control = controls.find((item) => item.ref === action.ref)
-        check(control, "현재 페이지에 없는 버튼입니다.")
-        await approve("이 항목을 클릭할까요?", (control.href ?? origin) + "\n" + control.label)
+        check(control, "현재 페이지에 없는 항목입니다.")
+        if (action.action === "fill") {
+          check(control.input && (!action.submit || control.search), "입력 또는 검색을 허용하지 않는 항목입니다.")
+          await approve(action.submit ? "입력 후 검색할까요?" : "이 내용을 입력할까요?",
+            [origin, control.label, action.text].join("\n"))
+        } else {
+          check(!control.input, "입력란은 텍스트 입력 도구로 조작하세요.")
+          await approve("이 항목을 클릭할까요?", (control.href ?? origin) + "\n" + control.label)
+        }
       }
       const evaluate = (code: string) => contents.executeJavaScriptInIsolatedWorld(1001, [{ code }])
       const inspect = async () => {
@@ -166,9 +205,21 @@ export function electronBrowser(confirm: Confirm): BrowserFactory {
           case "scroll":
             await evaluate("window.scrollBy(0, innerHeight * " + (action.direction === "up" ? "-0.8" : "0.8") + ")")
             break
-          case "click":
-            check(await evaluate("window.clickControl?.(" + action.ref + ")"), "화면이 바뀌어 클릭을 취소했습니다.")
+          case "back": {
+            // Chromium can skip entries reached through a scripted click or search.
+            const history = contents.navigationHistory
+            const previous = history.getActiveIndex() - 1
+            const entry = previous >= 0 ? history.getEntryAtIndex(previous) : undefined
+            check(entry && URL.parse(entry.url)?.origin === origin, "이전 페이지가 없습니다.")
+            history.goToIndex(previous)
             break
+          }
+          case "click":
+          case "fill": {
+            const args = action.action === "click" ? [action.ref] : [action.ref, action.text, action.submit]
+            check(await evaluate("window.useControl?.(..." + JSON.stringify(args) + ")"), "화면이 바뀌어 조작을 취소했습니다.")
+            break
+          }
         }
         await sleep(300, undefined, { signal })
         await evaluate("(" + waitForLayout.toString() + ")()")
@@ -189,7 +240,10 @@ export function electronBrowser(confirm: Confirm): BrowserFactory {
         ].filter(Boolean).join(" · ")
         return {
           summary,
-          text: JSON.stringify({ origin, errors, blocked, ...snapshot, controls: controls.map(({ ref, label, selected }) => ({ ref, label, selected })) }),
+          text: JSON.stringify({
+            origin, errors, blocked, ...snapshot,
+            controls: controls.map(({ href, ...control }) => ({ ...control, site: href ? URL.parse(href)?.origin : undefined })),
+          }),
           image,
         }
       }
@@ -198,7 +252,12 @@ export function electronBrowser(confirm: Confirm): BrowserFactory {
         return await Promise.race([
           inspect(),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error("브라우저 응답 시간이 초과됐습니다.")), 20_000)
+            timer = setTimeout(() => {
+              if (!win.isDestroyed()) win.destroy()
+              page = undefined
+              controls = []
+              reject(new Error("브라우저 응답 시간이 초과됐습니다."))
+            }, 20_000)
           }),
         ])
       } finally {

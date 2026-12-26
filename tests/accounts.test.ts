@@ -293,7 +293,8 @@ test("managed ChatGPT login, streaming, resume, account change and cloud submiss
   await settled(app, app.send(session, "no consent"), "failed")
   assert.ok(!calls.includes("turn/start"))
   await first.account(a.id, "confirm")
-  await settled(app, app.send(session, "first"))
+  const status = first.account(a.id, "status")
+  await Promise.all([status, settled(app, app.send(session, "first"))])
   assert.equal(app.session(session).events.filter((e) => e.kind === "stream").length, 2)
   const rt = (await restart()).app
   const second = connect(rt)

@@ -403,13 +403,14 @@ async function openWindow() {
   subscriptions = new Subscriptions(
     runtime.store,
     runtime.data,
-    (home, signal, agentCapable) => connectCodex(executable, home, signal, agentCapable),
+    (home, signal, agentCapable, browser) => connectCodex(executable, home, signal, agentCapable, browser),
     (id, url) => cloud.authorize(id, url),
     runCodexCloud(executable),
     confirmAction,
   )
   router = new ProviderRouter(runtime, subscriptions, {
     createBrowser: electronBrowser(confirmAction),
+    confirmAction,
     codexBinary: executable,
     defaultBrowser: () => "default",
     onNotify: notifyDesktop,
