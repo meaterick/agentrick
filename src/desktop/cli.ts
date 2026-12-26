@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { createInterface } from "node:readline"
+import { claudeBrowserConfig, type BrowserEndpoint } from "./browser_config.ts"
+import { acpTurn } from "./acp.ts"
 import { Stop } from "../core/agents.ts"
 import { directory } from "../core/files.ts"
 import type { Store } from "../core/store.ts"
@@ -18,6 +20,7 @@ import type {
   WebAccount,
 } from "../shared/cloud.ts"
 import { check, redact } from "../shared/safety.ts"
+import type { SecurityPolicy } from "../shared/features.ts"
 import { classifyProviderError, DEFAULT_QUOTA_COOLDOWN_SEC, parseResetTime } from "./failover.ts"
 
 export interface ProviderInspection {
@@ -36,16 +39,21 @@ export interface ProviderToolEvent {
   tool: string
   summary: string
   status: "running" | "done" | "error"
+  preview?: string
 }
 
 export interface ProviderTurnOptions {
   account: WebAccount
   prompt: string
+  imagePaths?: string[]
+  browserMcp?: BrowserEndpoint
+  confirmAction?: (request: { title: string; detail: string; signal: AbortSignal }) => Promise<boolean>
   cwd?: string
   agentMode?: AgentMode
   effort?: ReasoningEffort
   model?: string
   webSearch?: boolean
+  securityPolicy?: SecurityPolicy
   inheritHostConfig?: boolean
   sessionId?: string
   expectedIdentity?: string
@@ -69,7 +77,7 @@ export interface ProviderAdapter {
   logout(account: WebAccount, signal: AbortSignal): Promise<Subscription>
   turn(options: ProviderTurnOptions): Promise<ProviderTurnResult>
   detectHost?(signal: AbortSignal): Promise<ProviderInspection | null>
-  listModels?(signal: AbortSignal): Promise<ModelOption[]>
+  listModels?(signal: AbortSignal, accountId?: string): Promise<ModelOption[]>
   close?(): void
 }
 
@@ -1400,7 +1408,9 @@ export class ClaudeCliAdapter implements ProviderAdapter {
     let usage: TokenUsage | undefined
     const redactor = createRedactingStream(options.onDelta)
 
+    let dispose: (() => void) | undefined
     try {
+      if (options.browserMcp) dispose = claudeBrowserConfig(args, options.browserMcp)
       const { code, stderr } = await this.stream(binary, args, {
         cwd,
         env: claudeEnv(configDir, mode === "chat"),
@@ -1411,10 +1421,11 @@ export class ClaudeCliAdapter implements ProviderAdapter {
           if (ev.kind === "init") {
             sessionId = ev.sessionId
             options.onSession?.(ev.sessionId, identity)
-            if (ev.mcpServers?.length) {
+            const servers = ev.mcpServers?.filter((name) => !options.browserMcp || name !== "agentrick")
+            if (servers?.length) {
               options.onTool?.({
                 tool: "MCP",
-                summary: ev.mcpServers.slice(0, 6).join(", "),
+                summary: servers.slice(0, 6).join(", "),
                 status: "done",
               })
             }
@@ -1423,7 +1434,10 @@ export class ClaudeCliAdapter implements ProviderAdapter {
             if (!redactor.push(ev.text)) controller.abort(new Stop("failure", "응답이 너무 깁니다."))
           } else if (ev.kind === "assistant") {
             if (ev.tools?.length) {
-              for (const toolEv of ev.tools) options.onTool?.(toolEv)
+              for (const toolEv of ev.tools) {
+                if (options.browserMcp && toolEv.tool.startsWith("mcp__agentrick__browser_")) continue
+                options.onTool?.(toolEv)
+              }
             }
             if (!sawDelta && ev.text) {
               sawAssistant = true
@@ -1492,6 +1506,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       throw err
     } finally {
       options.signal.removeEventListener("abort", onAbort)
+      dispose?.()
     }
   }
 }
@@ -1813,9 +1828,14 @@ export class GeminiCliAdapter implements ProviderAdapter {
     const parseLine = found.flavor === "agy" ? parseAgyStreamLine : parseGeminiStreamLine
 
     try {
+      const env = geminiEnv(found.flavor === "agy" ? undefined : homeDir, true)
+      if (options.browserMcp) {
+        const result = await acpTurn(found.flavor, found.binary, cwd, env, options, options.browserMcp, identity)
+        if (result) return result
+      }
       const { code, stderr } = await this.stream(found.binary, args, {
         cwd,
-        env: geminiEnv(found.flavor === "agy" ? undefined : homeDir, true),
+        env,
         signal: controller.signal,
         stdin: options.prompt,
         onLine: (line) => {
@@ -2019,6 +2039,10 @@ export class CommandCodeCliAdapter implements ProviderAdapter {
     const redactor = createRedactingStream(options.onDelta)
 
     try {
+      if (options.browserMcp) {
+        const result = await acpTurn("command", binary, cwd, commandCodeEnv(true), options, options.browserMcp, identity)
+        if (result) return result
+      }
       const { code, stderr } = await this.stream(binary, args, {
         cwd,
         env: commandCodeEnv(true),

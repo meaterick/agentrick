@@ -737,6 +737,7 @@
 
 /* Floating Popover Menus (+ Menu, AI Route Menu, Unified Model & Effort Popover) */
 .floating-menu {
+  --menu-height: calc(var(--composer-top, 100vh) - var(--bar) - 16px);
   position: absolute;
   bottom: calc(100% + 8px);
   z-index: 40;
@@ -753,18 +754,19 @@
 .plus-menu {
   left: 0;
   width: 268px;
-  max-height: min(360px, calc(100vh - 140px));
+  max-height: min(360px, var(--menu-height));
   overflow-y: auto;
 }
 .route-menu {
   left: 0;
   width: 286px;
-  max-height: min(340px, calc(100vh - 140px));
+  max-height: min(340px, var(--menu-height));
   overflow-y: auto;
 }
 .model-popover {
   right: 0;
   width: min(356px, calc(100vw - 48px));
+  max-height: var(--menu-height);
   padding: 0;
   overflow: hidden;
 }
@@ -875,6 +877,7 @@
 /* Unified Cross-Provider Model & Effort Popover internals */
 .model-filter-tabs {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 3px;
   padding: 7px 8px;
@@ -909,6 +912,7 @@
   font-weight: 650;
 }
 .model-scroll-list {
+  min-height: 0;
   max-height: min(320px, 44vh);
   overflow-y: auto;
   padding: 6px;
@@ -1096,6 +1100,7 @@
 }
 .effort-footer {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -2388,6 +2393,35 @@ dialog.wide {
   border: 1px solid var(--hairline);
   border-radius: 12px;
   background: color-mix(in srgb, var(--elevated) 42%, transparent);
+}
+.browser-capture {
+  margin: 10px 0;
+  color: var(--tone);
+  font-size: 12px;
+}
+.browser-capture img {
+  display: block;
+  margin: 8px auto;
+  max-width: 100%;
+  max-height: min(420px, 45vh);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+}
+.browser-capture div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.browser-capture button {
+  padding: 5px 8px;
+  color: var(--tone);
+  border-radius: 6px;
+}
+.browser-capture button[aria-pressed="true"],
+.browser-capture button:hover {
+  background: var(--focus-bg);
+  color: var(--foreground);
 }
 .tool-step {
   display: flex;

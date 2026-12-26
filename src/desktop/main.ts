@@ -8,6 +8,7 @@ import { once } from "node:events"
 import { Runtime, dispatch } from "../core/runtime.ts"
 import { connectCodex, Subscriptions, runCodexCloud } from "./codex.ts"
 import { CloudProfiles, installedBrowsers, openBrowser } from "./cloud.ts"
+import { electronBrowser } from "./browser_page.ts"
 import { ProviderRouter } from "./router.ts"
 import type {
   AccountAction,
@@ -148,7 +149,7 @@ async function request(local: Runtime, method: string, args: unknown[]) {
     case "pool_status":
       return router.poolStatus(args[0] === true)
     case "list_models":
-      return router.listModels(args[0] as Provider)
+      return router.listModels(args[0] as Provider, typeof args[1] === "string" ? args[1] : undefined)
     case "detect_accounts":
       return router.detectAccounts()
     case "auto_sync":
@@ -382,14 +383,34 @@ async function openWindow() {
         "bin",
         binary,
       )
+  const confirmAction = async (
+    { title, detail, signal }: { title: string; detail: string; signal: AbortSignal },
+  ) => {
+    if (exiting || !window || window.isDestroyed() || signal.aborted) return false
+    if (window.isMinimized()) window.restore()
+    const { response } = await dialog.showMessageBox(window, {
+      type: "question",
+      title: "Agentrick · 작업 승인",
+      message: title,
+      detail,
+      buttons: ["거절", "이번 요청 허용"],
+      defaultId: 0,
+      cancelId: 0,
+      signal,
+    })
+    return response === 1 && !exiting && !signal.aborted
+  }
   subscriptions = new Subscriptions(
     runtime.store,
     runtime.data,
-    (home, signal, agentCapable) => connectCodex(executable, home, signal, agentCapable),
+    (home, signal, agentCapable, browser) => connectCodex(executable, home, signal, agentCapable, browser),
     (id, url) => cloud.authorize(id, url),
     runCodexCloud(executable),
+    confirmAction,
   )
   router = new ProviderRouter(runtime, subscriptions, {
+    createBrowser: electronBrowser(confirmAction),
+    confirmAction,
     codexBinary: executable,
     defaultBrowser: () => "default",
     onNotify: notifyDesktop,
@@ -510,6 +531,7 @@ async function openWindow() {
     }
   })
   window.once("ready-to-show", () => window.show())
+  window.once("closed", () => { if (!exiting) app.quit() })
   await window.loadFile(page)
 }
 

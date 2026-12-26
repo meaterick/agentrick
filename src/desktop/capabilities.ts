@@ -56,6 +56,7 @@ export function discoverWorkspaceCapabilities(
   remoteControl: Record<RemoteProvider, RemoteControlState>,
   overrides?: {
     homeDir?: string
+    codexBinary?: string
     findBinary?: (name: "claude" | "agy" | "gemini" | "command") => string | undefined
   },
 ): WorkspaceCapabilities {
@@ -110,9 +111,9 @@ export function discoverWorkspaceCapabilities(
         features: ["파일 편집·Bash", "MCP·Skills·Hooks", "CLAUDE.md", "Remote Control (Connect)", "네이티브 --resume"],
       },
       codex: {
-        installed: true,
+        installed: overrides?.codexBinary ? existsSync(overrides.codexBinary) : true,
         flavor: "bundled",
-        features: ["Workspace Write 샌드박스", "실시간 웹 검색", "Reasoning Effort", "Codex Cloud", "네이티브 스레드 재개"],
+        features: ["파일 편집·터미널", "MCP 승인", "실시간 웹 검색", "추론 강도", "Codex Cloud"],
       },
       gemini: {
         installed: !!(agyBin || geminiBin),

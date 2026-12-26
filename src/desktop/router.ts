@@ -9,6 +9,7 @@ import { active } from "../shared/model.ts"
 import {
   MODEL_ID_PATTERN,
   MODEL_PRESETS,
+  browserRestriction,
   providers,
   type AccountAction,
   type AccountStatus,
@@ -44,7 +45,9 @@ import {
   SessionExpiredError,
   type CliInstallSpec,
   type ProviderAdapter,
+  type ProviderTurnOptions,
 } from "./cli.ts"
+import { runBrowserTurn, type BrowserFactory } from "./browser.ts"
 import type { Subscriptions } from "./codex.ts"
 import {
   AGENT_RESEED_HISTORY_CAP,
@@ -62,7 +65,7 @@ import {
   type FileSnapshot,
 } from "./failover.ts"
 
-import type { FeatureManager } from "./features.ts"
+import { sessionImagePath, type FeatureManager } from "./features.ts"
 import { sendWebhookNotification } from "./remote_server.ts"
 
 const DIRECT_PROVIDERS = new Set<Provider>(["codex", "claude", "gemini", "command"])
@@ -71,6 +74,8 @@ const AGENT_MODES = new Set<AgentMode>(["auto", "accept-edits", "plan", "full-au
 const EFFORT_LEVELS = new Set<ReasoningEffort>(["", "low", "medium", "high", "max"])
 
 export interface RouterOptions {
+  createBrowser?: BrowserFactory
+  confirmAction?: ProviderTurnOptions["confirmAction"]
   claude?: ProviderAdapter
   gemini?: ProviderAdapter
   command?: ProviderAdapter
@@ -91,9 +96,11 @@ export class ProviderRouter {
   private features?: FeatureManager
   private active = new Map<string, AbortController>()
   private installing = new Map<InstallableProvider, AbortController>()
-  private modelCache = new Map<Provider, { at: number; items: ModelOption[] }>()
+  private modelCache = new Map<string, { at: number; items: ModelOption[] }>()
   private remoteControl = new RemoteControlManager()
   private codexBinary?: string
+  private createBrowser?: BrowserFactory
+  private confirmAction?: ProviderTurnOptions["confirmAction"]
   private defaultBrowser: () => Browser
   private retryDelayMs: number
   private confirmInstall?: (spec: CliInstallSpec) => Promise<boolean>
@@ -104,6 +111,8 @@ export class ProviderRouter {
     this.runtime = runtime
     this.codex = codex
     this.codexBinary = opts?.codexBinary
+    this.createBrowser = opts?.createBrowser
+    this.confirmAction = opts?.confirmAction
     this.adapters = {
       codex: opts?.codexAdapter ?? codex.asAdapter(),
       claude: opts?.claude ?? new ClaudeCliAdapter(runtime.store, runtime.data, { openUrl: opts?.openUrl }),
@@ -219,6 +228,7 @@ export class ProviderRouter {
       agentMode,
       effort,
       webSearch,
+      browserTools: input.browserTools === undefined ? prev.browserTools : input.browserTools === true,
       inheritHostConfig,
       models,
       autoDetectOnStart,
@@ -236,9 +246,11 @@ export class ProviderRouter {
     return config
   }
 
-  async listModels(provider: Provider): Promise<ModelOption[]> {
+  async listModels(provider: Provider, accountId?: string): Promise<ModelOption[]> {
     check(DIRECT_PROVIDERS.has(provider), "지원하지 않는 서비스입니다.")
-    const cached = this.modelCache.get(provider)
+    if (accountId) check(this.store.get("accounts", accountId).provider === provider, "AI 계정을 확인하세요.")
+    const key = accountId ?? provider
+    const cached = this.modelCache.get(key)
     const now = Date.now()
     if (cached && now - cached.at < 300_000) return cached.items
 
@@ -246,17 +258,19 @@ export class ProviderRouter {
     let discovered: ModelOption[] = []
     const adapter = this.adapters[provider]
     if (adapter?.listModels) {
-      discovered = await adapter.listModels(AbortSignal.timeout(8000)).catch(() => [])
+      discovered = await adapter.listModels(AbortSignal.timeout(provider === "codex" ? 20000 : 8000), accountId).catch(() => [])
     }
 
+    // Do not reintroduce hidden models or cache an offline fallback after a failed probe.
+    if (provider === "codex" && !discovered.length) return presets
     const merged: ModelOption[] = []
     const seen = new Set<string>()
-    for (const item of [...discovered, ...presets]) {
+    for (const item of provider === "codex" ? discovered : [...discovered, ...presets]) {
       if (!item.id || seen.has(item.id)) continue
       seen.add(item.id)
       merged.push(item)
     }
-    this.modelCache.set(provider, { at: now, items: merged })
+    this.modelCache.set(key, { at: now, items: merged })
     return merged
   }
 
@@ -299,6 +313,7 @@ export class ProviderRouter {
     const nowSec = Math.floor(Date.now() / 1000)
     const prev = this.store.find("quotas", accountId)
     const resolvedIdentity = status.signedIn ? (identity || prev?.identity) : undefined
+    if (prev?.identity !== resolvedIdentity) this.modelCache.delete(accountId)
     if (status.remaining?.includes(0)) {
       const resets = status.remaining.flatMap((n, i) => (n === 0 && status.resets?.[i] ? [status.resets[i]] : []))
       const until = resets.length ? Math.max(...resets) : nowSec + DEFAULT_QUOTA_COOLDOWN_SEC
@@ -340,6 +355,7 @@ export class ProviderRouter {
     )
     if (account.provider === "codex") {
       const result = await this.codex.account(id, action)
+      if (action === "login" || action === "logout") this.modelCache.delete(id)
       if (action === "logout" || action === "revoke") this.store.remove("cooldowns", id)
       const saved = this.saveQuota(id, result, action === "logout" ? "" : this.codex.groupIdentity(id))
       if ((action === "login" || action === "confirm" || saved.confirmed) && saved.signedIn) {
@@ -578,7 +594,7 @@ export class ProviderRouter {
   workspaceCapabilities(sessionId: string): WorkspaceCapabilities {
     const session = this.store.find("sessions", sessionId)
     const folder = session ? this.store.find("resources", session.resource) : undefined
-    return discoverWorkspaceCapabilities(folder?.root, this.remoteControl.allStates())
+    return discoverWorkspaceCapabilities(folder?.root, this.remoteControl.allStates(), { codexBinary: this.codexBinary })
   }
 
   async workspaceChanges(sessionId: string): Promise<WorkspaceChanges> {
@@ -730,6 +746,15 @@ export class ProviderRouter {
         ? "plan"
         : clampedMode
     const isAgentMode = effectiveMode !== "chat"
+    const explicitBrowser = /^\/browser(?:\s|$)/i.test(job.prompt ?? "")
+    const browserBlock = browserRestriction(config)
+    if (explicitBrowser && (browserBlock || !this.createBrowser)) {
+      throw new Stop("policy", browserBlock || "브라우저는 데스크톱 앱에서 사용할 수 있습니다.")
+    }
+    const browser = !browserBlock && (explicitBrowser || config.browserTools !== false) ? this.createBrowser : undefined
+    const requestText = explicitBrowser
+      ? "Agentrick 브라우저 도구로 확인해 주세요.\n" + job.prompt!.replace(/^\/browser\s*/i, "")
+      : job.prompt ?? ""
     const allowWebSearch =
       config.securityPolicy?.networkAccess === "deny" ? false : config.webSearch
 
@@ -777,11 +802,15 @@ export class ProviderRouter {
       }
     }
 
+    const images = job.attachments?.map((image) => ({
+      name: image.name,
+      path: sessionImagePath(this.runtime.data, job.session, image),
+    }))
     const attachmentNote =
-      job.attachments && job.attachments.length > 0
-        ? `\n\n[첨부 이미지 — 직접 읽고 참고하세요]\n${job.attachments.map((a) => `- ${a.name}: ${a.path}`).join("\n")}`
+      images?.length
+        ? `\n\n[첨부 이미지 — 직접 읽고 참고하세요]\n${images.map((a) => `- ${a.name}: ${a.path}`).join("\n")}`
         : ""
-    const promptWithAttachments = (job.prompt ?? "") + attachmentNote
+    const promptWithAttachments = requestText + attachmentNote
     const memoryContext = this.features ? this.features.formatMemoriesContext(folder?.id) : ""
     const compactedPrefix = sessionRecord?.compactedSummary
       ? `<compacted_history>\n${sessionRecord.compactedSummary}\n</compacted_history>\n\n`
@@ -850,7 +879,7 @@ export class ProviderRouter {
 
         const handoff = buildHandoffPrompt({
           mode,
-          prompt: promptWithAttachments,
+          prompt: account.provider === "codex" ? requestText : promptWithAttachments,
           transcript: mode === "delta" ? deltaTurns : fullTranscript,
           partial: partialText || undefined,
           fromLabel:
@@ -932,14 +961,17 @@ export class ProviderRouter {
         })
 
         try {
-          const result = await adapter.turn({
+          const turn: ProviderTurnOptions = {
             account,
             prompt: finalPrompt,
+            imagePaths: account.provider === "codex" ? images?.map((image) => image.path) : undefined,
             cwd: isAgentMode ? workspaceRoot : undefined,
+            confirmAction: this.confirmAction,
             agentMode: effectiveMode,
             effort: config.effort,
             model: selectedModel,
             webSearch: allowWebSearch,
+            securityPolicy: config.securityPolicy,
             inheritHostConfig: config.inheritHostConfig,
             sessionId: useNativeResume ? savedSession!.id : undefined,
             expectedIdentity: useNativeResume ? savedSession!.identity : undefined,
@@ -964,6 +996,7 @@ export class ProviderRouter {
                 tool: toolEvent.tool,
                 summary: toolEvent.summary,
                 status: toolEvent.status,
+                ...(toolEvent.preview ? { preview: toolEvent.preview } : {}),
               })
             },
             onSession: (sessionId, identity) => {
@@ -992,7 +1025,10 @@ export class ProviderRouter {
                 update.identity ?? existing?.identity,
               )
             },
-          })
+          }
+          const result = browser
+            ? await runBrowserTurn(adapter, turn, browser)
+            : await adapter.turn(turn)
 
           // Success! Clear stale cooldown, persist native session, usage telemetry & active account.
           this.store.remove("cooldowns", account.id)
@@ -1071,6 +1107,7 @@ export class ProviderRouter {
           return result.text
         } catch (err) {
           if (signal.aborted) throw signal.reason ?? err
+          if (err instanceof Stop && err.state === "policy") throw err
           if (err instanceof SessionExpiredError && !reseededAfterExpiry) {
             delete cursor.sessions[account.id]
             savedSession = undefined

@@ -1,7 +1,7 @@
 {
   "name": "agentrick",
   "productName": "Agentrick",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "Agentrick desktop sessions and workflow editor",
   "author": "meaterick",
   "private": true,
@@ -39,6 +39,7 @@
         },
         {
           "from": "licenses",
+          "filter": ["Codex-*"],
           "to": "codex/licenses"
         }
       ],
@@ -68,8 +69,10 @@
     }
   },
   "devDependencies": {
+    "@agentclientprotocol/sdk": "2.16.1",
     "@fontsource-variable/pretendard": "^5.2.2",
-    "@openai/codex": "0.163.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@openai/codex": "0.180.0",
     "@types/node": "^24.10.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",

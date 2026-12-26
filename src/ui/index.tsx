@@ -2,6 +2,7 @@ import { createRoot } from "react-dom/client"
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ClipboardEvent,
@@ -60,6 +61,7 @@ import { catalog } from "../shared/profiles.ts"
 import { call, IconButton, message, type Panel } from "./common.tsx"
 import { Accounts, ServiceMark, SubmitCloud, TaskLink } from "./cloud.tsx"
 import {
+  browserRestriction,
   providers,
   type AccountStatus,
   type AgentMode,
@@ -189,21 +191,23 @@ function App() {
   const composerAreaRef = useRef<HTMLDivElement>(null)
   const speechRef = useRef<SpeechRecognitionLike | null>(null)
   const syncedOnStart = useRef(false)
-  const fetchedProvidersRef = useRef<Set<Provider>>(new Set())
   const prevBusyRef = useRef(false)
   const steerPendingRef = useRef<Record<string, boolean>>({})
   const [revision, setRevision] = useState(0)
 
   const sessionId = overview?.selected
   const session = overview?.sessions.find((s) => s.id === sessionId)
+  const accountById = new Map(overview?.accounts.map((item) => [item.id, item]))
+  const poolById = new Map(pool.map((item) => [item.accountId, item]))
+  const linkedAccounts = (overview?.failover.order ?? [])
+    .map((id) => accountById.get(id))
+    .filter((item): item is NonNullable<typeof item> => !!item)
   const autoSwitch = !!session?.autoSwitch
   const account = autoSwitch ? undefined : overview?.accounts.find((a) => a.id === session?.cloudAccount)
   const activeAutoAccount = autoSwitch
     ? overview?.accounts.find((a) => a.id === session?.activeAccount)
     : undefined
-  const firstLinkedAccount = overview?.failover.order
-    .map((id) => overview.accounts.find((a) => a.id === id))
-    .find((a): a is NonNullable<typeof a> => !!a)
+  const firstLinkedAccount = linkedAccounts[0]
   const activeProvider: Provider | undefined = autoSwitch
     ? (activeAutoAccount?.provider ?? firstLinkedAccount?.provider)
     : account && session?.direct
@@ -328,21 +332,25 @@ function App() {
     return () => window.clearInterval(timer)
   }, [paused?.resumeAt])
 
-  // Pre-fetch live models for ALL connected providers (never locked to a single active provider).
-  const connectedProviderKey = overview
-    ? [...new Set(overview.accounts.map((a) => a.provider))].sort().join(",")
-    : ""
+  // Probe the same profile that will run the selected model.
+  function modelAccount(provider: Provider) {
+    if (!overview) return
+    if (session?.direct && account?.provider === provider) return account
+    const matching = overview.accounts.filter((a) => a.provider === provider)
+    const ordered = linkedAccounts.filter((a) => a.provider === provider)
+    const eligible = (a: Overview["accounts"][number]) => poolById.get(a.id)?.eligible
+    return ordered.find(eligible) ?? ordered[0] ?? matching.find(eligible) ?? matching[0]
+  }
+  const codexAccountId = modelAccount("codex")?.id
+  const showModels = openMenu === "model" || panel === "settings"
   useEffect(() => {
-    if (!overview || overview.remote) return
-    const providersToFetch: Provider[] =
-      openMenu === "model"
-        ? ALL_PROVIDERS
-        : [...new Set(overview.accounts.map((a) => a.provider))]
+    setProviderModels((old) => ({ ...old, codex: undefined }))
+  }, [codexAccountId])
+  useEffect(() => {
+    if (overview?.remote !== false || !showModels) return
     let cancelled = false
-    for (const prov of providersToFetch) {
-      if (fetchedProvidersRef.current.has(prov)) continue
-      fetchedProvidersRef.current.add(prov)
-      void call("list_models", prov)
+    for (const prov of ALL_PROVIDERS) {
+      void call("list_models", prov, prov === "codex" ? codexAccountId : undefined)
         .then((list) => {
           if (!cancelled && list.length) {
             setProviderModels((old) => ({ ...old, [prov]: list }))
@@ -353,7 +361,24 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [overview?.remote, connectedProviderKey, openMenu])
+  }, [overview?.remote, codexAccountId, showModels])
+
+  // The new-session composer is centered, so only part of the viewport is above it.
+  useLayoutEffect(() => {
+    const shell = composerAreaRef.current
+    if (!openMenu || !shell) return
+    const measure = () => shell.style.setProperty("--composer-top", shell.getBoundingClientRect().top + "px")
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(shell)
+    if (shell.parentElement) observer.observe(shell.parentElement)
+    window.addEventListener("resize", measure)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener("resize", measure)
+      shell.style.removeProperty("--composer-top")
+    }
+  }, [openMenu])
 
   // Close floating composer menus when clicking outside or pressing Escape.
   useEffect(() => {
@@ -633,7 +658,20 @@ function App() {
     })
   }
 
+  function prepareBrowser(draft = "") {
+    if (!overview || !inAppAi || overview.remote) {
+      showToast("데스크톱에서 AI를 직접 연결하거나 자동 전환을 선택하세요.")
+      return
+    }
+    const blocked = browserRestriction(overview.failover)
+    if (blocked) return showToast(blocked)
+    updateText("/browser " + draft.replace(/^\/browser\s*/i, ""))
+    prompt.current?.focus()
+    showToast("주소와 확인할 내용을 적어 주세요. 예시  /browser http://localhost:5173 모바일 화면 확인")
+  }
+
   const baseCommands: Record<string, [string, () => void]> = {
+    "/browser": ["AI 브라우저 검사 · 주소와 요청 입력", () => prepareBrowser()],
     "/login": ["계정 연결", () => openAccounts()],
     "/auto": ["통합 자동 전환 및 4대 AI 원클릭 허브", () => openAccounts("auto")],
     "/settings": ["환경 설정 (자동화·실행 모드·확장·보안·원격)", () => setPanel("settings")],
@@ -744,6 +782,10 @@ function App() {
   function send() {
     if (!text.trim() || !sessionId || !loaded || confirmWrite) return
     const trimmed = text.trim()
+    if (/^\/browser\s/i.test(trimmed) && (!inAppAi || overview?.remote || browserRestriction(overview?.failover ?? {}))) {
+      prepareBrowser(trimmed)
+      return
+    }
     if (trimmed.startsWith("/remember ")) {
       const memText = trimmed.slice("/remember ".length).trim()
       if (memText && session) {
@@ -860,11 +902,6 @@ function App() {
   const sessionName = session.name === "New session" ? "새 세션" : session.name
   const folderName = resource?.id === "demo" ? "예제 프로젝트" : resource?.name
   const localProfileName = catalog[session.profiles.order[0]]?.name ?? session.profiles.order[0]
-  const accountById = new Map(overview.accounts.map((item) => [item.id, item]))
-  const poolById = new Map(pool.map((item) => [item.accountId, item]))
-  const linkedAccounts = overview.failover.order
-    .map((id) => accountById.get(id))
-    .filter((item): item is NonNullable<typeof item> => !!item)
   const readyPoolCount = overview.failover.order.filter((id) => poolById.get(id)?.eligible).length
   const readyAccounts = overview.accounts.filter((a) => poolById.get(a.id)?.eligible)
   const directAccounts =
@@ -907,15 +944,7 @@ function App() {
     void attempt(async () => {
       await call("set_session_model", session.id, targetProvider, modelId)
 
-      const matchingOrder = overview.failover.order
-        .map((id) => accountById.get(id))
-        .filter((a): a is NonNullable<typeof a> => !!a && a.provider === targetProvider)
-      const matchingAll = overview.accounts.filter((a) => a.provider === targetProvider)
-      const targetAccount =
-        matchingOrder.find((a) => poolById.get(a.id)?.eligible) ??
-        matchingOrder[0] ??
-        matchingAll.find((a) => poolById.get(a.id)?.eligible) ??
-        matchingAll[0]
+      const targetAccount = modelAccount(targetProvider)
 
       if (!targetAccount) {
         await refresh()
@@ -1435,6 +1464,7 @@ function App() {
                     busy={busy}
                     onSelectMode={(nextMode) => patchFailover({ agentMode: nextMode })}
                     onAttachImage={() => imageInputRef.current?.click()}
+                    onBrowser={() => prepareBrowser(text)}
                     onOpenFiles={() => setPanel("files")}
                     onShowFolder={() => void attempt(() => call("show_folder", session.resource))}
                     onToggleSlash={() => {
@@ -1981,6 +2011,7 @@ function App() {
         panel && (
           <Settings
             panel={panel}
+            providerModels={providerModels}
             overview={overview}
             session={session}
             version={version}

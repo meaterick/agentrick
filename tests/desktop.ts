@@ -2,8 +2,50 @@ import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { _electron, type Page } from "playwright-core"
+import { _electron, type ElectronApplication, type Page } from "playwright-core"
 import electron from "electron"
+import { extractObscura } from "../src/desktop/obscura.ts"
+
+async function verifyObscura(app: ElectronApplication) {
+  const html = [
+    "<!doctype html><meta charset=utf-8><title>Guide</title>",
+    '<base href="https://example.org/"><nav>Menu</nav><main><h1>Guide</h1>',
+    '<button aria-pressed="true">TypeScript<span>7</span></button><button aria-pressed="false">CSS<span>4</span></button>',
+    "<pre><code>const ok = true</code></pre>",
+    "<table><tr><th>Tool</th><th>Value</th></tr><tr><td>Example</td><td>42</td></tr></table>",
+    '<p hidden>hidden note</p><div aria-hidden="true">private note</div>',
+    '<form><label>form label<input value="personal"></label></form>',
+    '<a href="/docs?k=private#test">Docs</a><a href="/docs">Docs again</a>',
+    '<a href="javascript:void(0)">Ignore</a><a href="https://user:pass@example.org">Account</a>',
+    '<p style="height:1400px">' + "아".repeat(8200) + "</p>",
+    '<a href="/end">마지막 링크</a></main>',
+  ].join("")
+  const result = await app.evaluate(async ({ BrowserWindow }, { source, html }) => {
+    const win = new BrowserWindow({ show: false, webPreferences: { sandbox: true, nodeIntegration: false } })
+    try {
+      await win.loadURL("data:text/html;charset=UTF-8," + encodeURIComponent(html))
+      const read = (mode: string, offset: number) => win.webContents.executeJavaScriptInIsolatedWorld(1001, [{
+        code: "(" + source + ")(..." + JSON.stringify([mode, offset, false]) + ")",
+      }])
+      const first = await read("markdown", 0)
+      return { first, second: await read("markdown", first.nextOffset), list: await read("links", 0) }
+    } finally {
+      win.destroy()
+    }
+  }, { source: extractObscura.toString(), html })
+  assert.equal(result.first.nextOffset, 8000)
+  assert.equal(result.second.nextOffset, null)
+  assert.match(result.first.markdown, /^# Guide/)
+  assert.match(result.first.markdown, /\[x\] TypeScript 7\n+\[ \] CSS 4/)
+  assert.match(result.first.markdown, /\x60{3}\nconst ok = true\n\x60{3}/)
+  assert.match(result.first.markdown, /\| Tool \| Value \|\n\| --- \| --- \|/)
+  assert.match(result.second.markdown, /마지막 링크/)
+  assert.doesNotMatch(JSON.stringify(result), /Menu|private|hidden note|personal|form label|javascript:|user:pass/)
+  assert.deepEqual(result.list.links, [
+    { text: "Docs", href: "https://example.org/docs" },
+    { text: "마지막 링크", href: "https://example.org/end" },
+  ])
+}
 
 const dir = await mkdtemp(join(tmpdir(), "agentrick desktop "))
 const errors: string[] = []
@@ -13,7 +55,7 @@ const capture = async (page: Page, name: string) => {
   await page.waitForTimeout(400)
   await page.screenshot({ path: join(process.env.AGENTRICK_CAPTURES, name + ".png") })
 }
-async function run(test: (page: Page) => Promise<void>) {
+async function run(test: (page: Page, app: ElectronApplication) => Promise<void>) {
   const packaged = process.env.AGENTRICK_EXE
   const app = await _electron.launch({
     executablePath: packaged || String(electron),
@@ -39,7 +81,7 @@ async function run(test: (page: Page) => Promise<void>) {
       await page.evaluate(() => typeof (window as Window & { require?: unknown }).require),
       "undefined",
     )
-    await test(page).catch(async (error) => {
+    await test(page, app).catch(async (error) => {
       await capture(page, "failure")
       throw error
     })
@@ -49,7 +91,8 @@ async function run(test: (page: Page) => Promise<void>) {
 }
 
 try {
-  await run(async (page) => {
+  await run(async (page, app) => {
+    await verifyObscura(app)
     const prompt = page.getByLabel("프롬프트", { exact: true })
     assert.equal(await prompt.inputValue(), "")
     await capture(page, "first")
@@ -143,7 +186,7 @@ try {
     await page.getByText("작업 연결됨").waitFor()
     await capture(page, "cloud")
   })
-  await run(async (page) => {
+  await run(async (page, app) => {
     await page.getByText("작업 연결됨").waitFor()
     await page.getByTitle("클라우드 작업 링크").click()
     assert.equal(await page.getByLabel("작업 주소").inputValue(), "https://claude.ai/code/session_1234567890")
@@ -154,6 +197,14 @@ try {
     const dialog = page.getByRole("dialog")
     await dialog.getByText("자동 실행 및 백그라운드 동기화").waitFor()
     await dialog.getByRole("button", { name: /AI 실행 · 모델/ }).click()
+    const browserToggle = dialog.getByRole("checkbox", { name: /AI가 대화 중 브라우저 사용/ })
+    assert.equal(await browserToggle.isChecked(), true)
+    await browserToggle.locator("..").click()
+    await dialog.getByText("자동 저장됨").waitFor()
+    assert.equal(await browserToggle.isChecked(), false)
+    await browserToggle.locator("..").click()
+    await dialog.getByLabel("Codex 모델").selectOption("gpt-6.2-sol")
+    await dialog.getByText("자동 저장됨").waitFor()
     await dialog.getByLabel("Claude Code 모델").selectOption("claude-opus-4-6")
     await dialog.getByText("자동 저장됨").waitFor()
     await dialog.getByRole("button", { name: /작업 폴더 관리/ }).click()
@@ -202,11 +253,33 @@ try {
     const modelPopover = page.locator(".model-popover")
     await modelPopover.waitFor()
     await modelPopover.getByText("Opus (최신)").waitFor()
-    await modelPopover.getByText("GPT-6.1-Sol (기본)").waitFor()
+    // The account decides which model is marked as default. Offline presets have no default.
+    const astra = modelPopover.getByText(/^GPT-6\.3-Astra( \(기본\))?$/)
+    await astra.waitFor()
+    await modelPopover.getByText("GPT-6.2-Sol", { exact: true }).waitFor()
+    await modelPopover.getByText("GPT-6.2-Astra", { exact: true }).waitFor()
     await modelPopover.getByText("Gemini 4 Neon").waitFor()
     await modelPopover.getByText("DeepSeek V3").waitFor()
     await modelPopover.getByRole("radio", { name: "최대" }).click()
     await capture(page, "model-popover")
+    const originalSize = await app.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows()[0]
+      const size = win.getSize()
+      win.setSize(980, 650)
+      return size
+    })
+    await page.waitForFunction(() => window.innerHeight <= 650)
+    await modelPopover.getByRole("tab", { name: "Codex" }).click()
+    const menuBox = await modelPopover.boundingBox()
+    assert.ok(menuBox && menuBox.y >= 44, "Model picker must stay below the title bar")
+    await modelPopover.getByText("GPT-6.1-Sol", { exact: true }).waitFor()
+    await capture(page, "codex-models")
+    await astra.click()
+    await modelBtn.filter({ hasText: "GPT-6.3-Astra" }).waitFor()
+    await app.evaluate(({ BrowserWindow }, [width, height]) => {
+      BrowserWindow.getAllWindows()[0].setSize(width, height)
+    }, originalSize)
+    await modelBtn.click()
     await modelPopover.getByRole("button", { name: /Opus \(최신\)/ }).click()
     await page.getByRole("button", { name: "동작 모델 선택" }).filter({ hasText: "Opus (최신)" }).waitFor()
     await page.getByRole("button", { name: "동작 모델 선택" }).filter({ hasText: "최대" }).waitFor()
@@ -215,6 +288,11 @@ try {
     await page.getByRole("button", { name: "작업 메뉴 열기" }).click()
     const plusMenu = page.locator(".plus-menu")
     await plusMenu.waitFor()
+    await plusMenu.getByRole("menuitem", { name: /AI 브라우저 검사/ }).click()
+    const browserPrompt = page.getByLabel("프롬프트", { exact: true })
+    assert.match(await browserPrompt.inputValue(), /^\/browser /)
+    await browserPrompt.fill("")
+    await page.getByRole("button", { name: "작업 메뉴 열기" }).click()
     await plusMenu.getByRole("menuitem", { name: /이미지 · 스크린샷 첨부/ }).waitFor()
     await plusMenu.getByRole("menuitem", { name: /현재 세션 분기/ }).waitFor()
     await plusMenu.getByRole("menuitem", { name: /권한 모드/ }).click()

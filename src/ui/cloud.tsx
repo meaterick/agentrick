@@ -26,6 +26,7 @@ import {
 } from "lucide-react"
 import {
   browserNames,
+  browserRestriction,
   providers,
   type AccountAction,
   type AccountPage,
@@ -903,6 +904,18 @@ export function Accounts({ accounts, failover, session, initialTab, close, refre
                 <details className="external-ref-details">
                   <summary>고급 도구 · 워크스페이스 MCP · Remote Control · 네이티브 터미널</summary>
                   <div className="capabilities-panel compact">
+                    <div className="cap-muted">
+                      AI 브라우저 · {browserRestriction(config) || (config.browserTools !== false ? "일반 대화에서 사용 가능" : "/browser 요청에서 사용 가능")}
+                    </div>
+                    {(Object.keys(caps.clis) as Provider[]).map((key) => {
+                      const cli = caps.clis[key]
+                      return (
+                        <div key={key} className="cap-muted">
+                          <strong>{providers[key].name}</strong> · {cli.installed ? cli.features.join(" · ") : "CLI 미감지"}
+                        </div>
+                      )
+                    })}
+                    <div className="cap-muted">실제 도구 사용은 로그인 상태, 작업 폴더 권한과 실행 모드에 따라 달라집니다.</div>
                     <div className="cap-tags">
                       {caps.instructions.length > 0 ? (
                         caps.instructions.map((file) => (
