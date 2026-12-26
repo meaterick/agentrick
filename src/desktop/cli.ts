@@ -1421,10 +1421,11 @@ export class ClaudeCliAdapter implements ProviderAdapter {
           if (ev.kind === "init") {
             sessionId = ev.sessionId
             options.onSession?.(ev.sessionId, identity)
-            if (ev.mcpServers?.length) {
+            const servers = ev.mcpServers?.filter((name) => !options.browserMcp || name !== "agentrick")
+            if (servers?.length) {
               options.onTool?.({
                 tool: "MCP",
-                summary: ev.mcpServers.slice(0, 6).join(", "),
+                summary: servers.slice(0, 6).join(", "),
                 status: "done",
               })
             }

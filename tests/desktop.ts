@@ -4,6 +4,46 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { _electron, type ElectronApplication, type Page } from "playwright-core"
 import electron from "electron"
+import { extractObscura } from "../src/desktop/obscura.ts"
+
+async function verifyObscura(app: ElectronApplication) {
+  const html = [
+    "<!doctype html><meta charset=utf-8><title>Guide</title>",
+    '<base href="https://example.org/"><nav>Menu</nav><main><h1>Guide</h1>',
+    "<pre><code>const ok = true</code></pre>",
+    "<table><tr><th>Tool</th><th>Value</th></tr><tr><td>Example</td><td>42</td></tr></table>",
+    '<p hidden>hidden note</p><div aria-hidden="true">private note</div>',
+    '<form><label>form label<input value="personal"></label></form>',
+    '<a href="/docs?k=private#test">Docs</a><a href="/docs">Docs again</a>',
+    '<a href="javascript:void(0)">Ignore</a><a href="https://user:pass@example.org">Account</a>',
+    '<p style="height:1400px">' + "아".repeat(8200) + "</p>",
+    '<a href="/end">마지막 링크</a></main>',
+  ].join("")
+  const result = await app.evaluate(async ({ BrowserWindow }, { source, html }) => {
+    const win = new BrowserWindow({ show: false, webPreferences: { sandbox: true, nodeIntegration: false } })
+    try {
+      await win.loadURL("data:text/html;charset=UTF-8," + encodeURIComponent(html))
+      const read = (mode: string, offset: number) => win.webContents.executeJavaScriptInIsolatedWorld(1001, [{
+        code: "(" + source + ")(..." + JSON.stringify([mode, offset, false]) + ")",
+      }])
+      const first = await read("markdown", 0)
+      return { first, second: await read("markdown", first.nextOffset), list: await read("links", 0) }
+    } finally {
+      win.destroy()
+    }
+  }, { source: extractObscura.toString(), html })
+  assert.equal(result.first.nextOffset, 8000)
+  assert.equal(result.second.nextOffset, null)
+  assert.match(result.first.markdown, /^# Guide/)
+  assert.match(result.first.markdown, /\x60{3}\nconst ok = true\n\x60{3}/)
+  assert.match(result.first.markdown, /\| Tool \| Value \|\n\| --- \| --- \|/)
+  assert.match(result.second.markdown, /마지막 링크/)
+  assert.doesNotMatch(JSON.stringify(result), /Menu|private|hidden note|personal|form label|javascript:|user:pass/)
+  assert.deepEqual(result.list.links, [
+    { text: "Docs", href: "https://example.org/docs" },
+    { text: "마지막 링크", href: "https://example.org/end" },
+  ])
+}
 
 const dir = await mkdtemp(join(tmpdir(), "agentrick desktop "))
 const errors: string[] = []
@@ -49,7 +89,8 @@ async function run(test: (page: Page, app: ElectronApplication) => Promise<void>
 }
 
 try {
-  await run(async (page) => {
+  await run(async (page, app) => {
+    await verifyObscura(app)
     const prompt = page.getByLabel("프롬프트", { exact: true })
     assert.equal(await prompt.inputValue(), "")
     await capture(page, "first")

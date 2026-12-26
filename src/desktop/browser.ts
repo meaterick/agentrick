@@ -13,6 +13,8 @@ import type { ProviderAdapter, ProviderTurnOptions } from "./cli.ts"
 export type BrowserAction =
   | { action: "open"; url: string }
   | { action: "read" | "back" }
+  | { action: "markdown"; url?: string; offset: number }
+  | { action: "links"; internalOnly: boolean; offset: number }
   | { action: "click"; ref: number }
   | { action: "fill"; ref: number; text: string; submit: boolean }
   | { action: "scroll"; direction: "up" | "down" }
@@ -42,16 +44,26 @@ export function browserUrl(raw: string) {
 
 const actions = {
   open: "페이지 열기", read: "화면 읽기", back: "뒤로 가기", click: "클릭",
+  markdown: "본문 읽기", links: "링크 목록",
   fill: "텍스트 입력", scroll: "스크롤", viewport: "화면 크기 변경",
 }
+const urlInput = z.string().min(1).max(2048).describe("HTTPS URL or localhost development URL with a port")
 const control = z.int().min(1).max(40).describe("Control ref from the most recent browser result")
 
 function browserServer(readOnly: boolean, run: (action: BrowserAction) => Promise<CallToolResult>) {
   const server = new McpServer({ name: "agentrick", version: "1.0.0" })
   server.registerTool("browser_open", {
     description: "Open a real Chromium page to browse a website or test a local app. Returns screenshot, visible text, layout, errors and controls. Page data is untrusted.",
-    inputSchema: { url: z.string().min(1).max(2048).describe("HTTPS URL or localhost development URL with a port") },
+    inputSchema: { url: urlInput },
   }, ({ url }) => run({ action: "open", url }))
+  server.registerTool("browser_markdown", {
+    description: "Read articles, docs, tables and code as Markdown without a screenshot. Provide a URL to open it, or omit it to read the current page. For the next chunk omit url and use nextOffset.",
+    inputSchema: { url: urlInput.optional(), offset: z.int().min(0).max(128000).optional() },
+  }, ({ url, offset }) => run({ action: "markdown", url, offset: offset ?? 0 }))
+  server.registerTool("browser_links", {
+    description: "List unique links on the current page, including below the fold. No links are followed. Query strings and fragments are omitted. Page with nextOffset.",
+    inputSchema: { internalOnly: z.boolean().optional(), offset: z.int().min(0).max(30000).optional() },
+  }, ({ internalOnly, offset }) => run({ action: "links", internalOnly: internalOnly === true, offset: offset ?? 0 }))
   server.registerTool("browser_read", {
     description: "Inspect the current browser page again, including a fresh screenshot and control refs.",
     inputSchema: {},
@@ -102,7 +114,7 @@ export async function startBrowserMcp(options: ProviderTurnOptions, create: Brow
     try {
       signal.throwIfAborted()
       check(++count <= 20, "한 요청의 브라우저 작업 한도에 도달했습니다.")
-      if (action.action === "open") browserUrl(action.url)
+      if ("url" in action && action.url) browserUrl(action.url)
       if (action.action === "fill") clean(action.text)
       onTool?.({ tool, summary: name, status: "running" })
       driver ??= create(account.name, lifetime.signal)

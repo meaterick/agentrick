@@ -28,6 +28,8 @@ await Promise.all([
     jsx: "automatic",
     minify: true,
   }),
+  copyFile("licenses/Obscura-LICENSE", "dist/Obscura-LICENSE"),
+  copyFile("licenses/Obscura-NOTICE", "dist/Obscura-NOTICE"),
   copyFile("src/ui/index.html", "dist/index.html"),
   copyFile("src/ui/icon.png", "dist/icon.png"),
   copyFile("node_modules/@fontsource-variable/pretendard/LICENSE", "dist/Pretendard-LICENSE"),

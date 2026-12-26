@@ -76,7 +76,7 @@ test("ordinary turns advertise MCP without changing prompts, parsing assistant t
   assert.deepEqual(f.output, { streamed: text, closed: 0, created: 0 })
 })
 
-const tools = ["browser_back", "browser_click", "browser_fill", "browser_open", "browser_read", "browser_scroll", "browser_viewport"]
+const tools = ["browser_back", "browser_click", "browser_fill", "browser_links", "browser_markdown", "browser_open", "browser_read", "browser_scroll", "browser_viewport"]
 test("MCP lists native tools and returns redacted text and JPEGs in one session", async (t) => {
   const f = fixture()
   const server = await f.start()
@@ -87,6 +87,7 @@ test("MCP lists native tools and returns redacted text and JPEGs in one session"
   for (const [action, args] of [
     ["open", { url: "https://example.com/" }], ["viewport", { width: 390, height: 760 }],
     ["fill", { ref: 2, text: "TypeScript", submit: true }], ["click", { ref: 1 }],
+    ["markdown", { offset: 8000 }], ["links", { internalOnly: true }],
     ["scroll", { direction: "down" }], ["back", {}], ["read", {}],
   ] as const) {
     const result = await client.callTool({ name: "browser_" + action, arguments: args })
@@ -96,7 +97,7 @@ test("MCP lists native tools and returns redacted text and JPEGs in one session"
     assert.deepEqual((result.content as unknown[])[1], { type: "image", mimeType: "image/jpeg", data: "abcd" })
   }
   assert.equal(f.output.created, 1)
-  assert.equal(f.actions.length, 7)
+  assert.equal(f.actions.length, 9)
   f.controller.abort(new Error("stopped"))
   server.close()
   assert.equal(f.output.closed, 1)
@@ -115,6 +116,7 @@ test("browser rejects web origins, other sessions, oversized requests, bad argum
   const client = await connect(server)
   t.after(() => client.close())
   for (const [name, args] of [
+    ["browser_markdown", { url: "file:///x" }], ["browser_links", { offset: -1 }],
     ["browser_open", { url: "file:///x" }], ["browser_click", { ref: 0 }], ["browser_evaluate", { code: "a()" }],
     ["browser_fill", { ref: 1, text: "password=secret" }], ["browser_viewport", { width: 100000, height: 500 }],
   ] as const) {

@@ -13,7 +13,7 @@ export function claudeBrowserConfig(args: string[], { url, token, readOnly }: Br
   const dispose = () => rmSync(dir, { force: true, recursive: true, maxRetries: 2 })
   try {
     writeFileSync(file, JSON.stringify(servers), { mode: 0o600, flag: "wx" })
-    const tools = ["open", "read", "back", "scroll", "viewport"]
+    const tools = ["open", "read", "back", "scroll", "viewport", "markdown", "links"]
     if (!readOnly) tools.push("click", "fill")
     args.push("--mcp-config", file, "--allowedTools", tools.map((name) => "mcp__agentrick__browser_" + name).join(","))
     return dispose

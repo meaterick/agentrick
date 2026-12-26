@@ -41,7 +41,7 @@ export async function acpTurn(
       const meta = tool._meta?.["gemini-cli"] as { mcp?: { server_name?: string; tool_name?: string } } | undefined
       // Only this session's own browser is reviewed by Electron directly at execution time.
       const ownBrowser = flavor === "gemini" && meta?.mcp?.server_name === "agentrick" &&
-        /^browser_(open|back|read|scroll|viewport|click|fill)$/.test(meta.mcp.tool_name ?? "")
+        /^browser_(open|back|read|scroll|viewport|markdown|links|click|fill)$/.test(meta.mcp.tool_name ?? "")
       const detail = redact([account.name, tool.title, JSON.stringify(tool.rawInput)].filter(Boolean).join("\n"))
         .replaceAll(browser.token, "[REDACTED]").slice(0, 1600)
       if (once && started && params.sessionId === sessionId && !signal.aborted &&
@@ -59,7 +59,7 @@ export async function acpTurn(
       if (u.sessionUpdate === "agent_message_chunk" && u.content.type === "text") {
         if (!stream.push(u.content.text)) connection.close(new Stop("failure", "응답이 너무 깁니다."))
       } else if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
-        if (/^(?:mcp_agentrick_)?browser_(open|back|read|scroll|viewport|click|fill)\b/.test(u.title ?? "")) {
+        if (/^(?:mcp_agentrick_)?browser_(open|back|read|scroll|viewport|markdown|links|click|fill)\b/.test(u.title ?? "")) {
           browserCalls.add(u.toolCallId)
         }
         if (browserCalls.has(u.toolCallId)) return

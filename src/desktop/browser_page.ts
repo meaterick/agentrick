@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 import { BrowserWindow, session } from "electron"
 import { check, redact } from "../shared/safety.ts"
+import { extractObscura } from "./obscura.ts"
 import { browserUrl, type BrowserAction, type BrowserFactory, type BrowserSnapshot } from "./browser.ts"
 
 type Confirm = (request: { title: string; detail: string; signal: AbortSignal }) => Promise<boolean>
@@ -151,10 +152,11 @@ export function electronBrowser(confirm: Confirm): BrowserFactory {
       return win
     }
 
-    async function approve(title: string, target: string) {
+    async function approve(title: string, target: string, textOnly = false) {
       const detail = redact([
         "AI 브라우저 · " + account, target,
-        "페이지 내용은 선택한 AI에 전송되며 화면 캡처가 대화에 저장됩니다.",
+        textOnly ? "화면에 보이지 않는 아래쪽 본문까지 읽고 선택한 AI에 전달합니다. 이 단계에서는 캡처를 저장하지 않습니다."
+          : "페이지 내용은 선택한 AI에 전송되며 화면 캡처가 대화에 저장됩니다.",
         "개인 브라우저와 분리된 세션에서 실행합니다.",
       ].join("\n")).replace(/[\u0000\u202a-\u202e\u2066-\u2069]/g, "")
       check(await confirm({ title, detail, signal }), "브라우저 요청을 거절했습니다.")
@@ -167,12 +169,12 @@ export function electronBrowser(confirm: Confirm): BrowserFactory {
         const link = controls.find((item) => item.ref === action.ref)?.href
         if (link && browserUrl(link).origin !== origin) return run({ action: "open", url: link })
       }
-      if (action.action === "open") {
-        const target = browserUrl(action.url)
-        await approve("이 페이지를 열고 AI에 전달할까요?", target.href)
-        if (origin !== target.origin || !page) {
+      const address = "url" in action && action.url ? browserUrl(action.url) : undefined
+      if (address) {
+        await approve("이 페이지를 열고 AI에 전달할까요?", address.href, action.action === "markdown")
+        if (origin !== address.origin || !page) {
           page?.destroy()
-          origin = target.origin
+          origin = address.origin
           page = createPage(origin)
         }
         controls = []
@@ -195,10 +197,23 @@ export function electronBrowser(confirm: Confirm): BrowserFactory {
       }
       const evaluate = (code: string) => contents.executeJavaScriptInIsolatedWorld(1001, [{ code }])
       const inspect = async () => {
+        if (address) await win.loadURL(address.href)
+        if (action.action === "markdown" || action.action === "links") {
+          if (address) {
+            await sleep(300, undefined, { signal })
+            await evaluate("(" + waitForLayout.toString() + ")()")
+          }
+          const args = [action.action, action.offset, action.action === "links" && action.internalOnly]
+          const data: ReturnType<typeof extractObscura> =
+            await evaluate("(" + extractObscura.toString() + ")(..." + JSON.stringify(args) + ")")
+          check(new URL(contents.getURL()).origin === origin, "승인한 사이트에서 벗어났습니다.")
+          const count = data.links ? data.links.length + "개" : data.markdown.length + "자"
+          return {
+            summary: [origin, count, "Obscura"].join(" · "),
+            text: JSON.stringify({ origin, ...data }),
+          }
+        }
         switch (action.action) {
-          case "open":
-            await win.loadURL(action.url)
-            break
           case "viewport":
             win.setContentSize(action.width, action.height)
             break

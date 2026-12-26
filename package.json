@@ -39,6 +39,7 @@
         },
         {
           "from": "licenses",
+          "filter": ["Codex-*"],
           "to": "codex/licenses"
         }
       ],
