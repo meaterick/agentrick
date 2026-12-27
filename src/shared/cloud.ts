@@ -212,6 +212,8 @@ export interface WorkspaceCapabilities {
   remoteControl: Record<RemoteProvider, RemoteControlState>
 }
 export type AccountAction = "status" | "login" | "logout" | "confirm" | "revoke" | "cancel"
+export const cloudHandoffOrder = ["claude", "codex", "gemini", "command"] as const
+
 export interface CloudOperations {
   subscription: (id: string, action: AccountAction) => Subscription
   cli_account: (id: string, action: AccountAction) => Subscription
@@ -221,6 +223,7 @@ export interface CloudOperations {
     environment: string,
     branch: string,
     prompt: string,
+    order?: Provider[],
   ) => void
   codex_status: (session: string, account: string) => string
   browsers: () => Browser[]

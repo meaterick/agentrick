@@ -214,7 +214,8 @@ function EventLine({
           <div>{text}</div>
         </div>
         <span>
-          Codex Cloud · {String(body.environment)} / {String(body.branch)} · 제출 시도
+          Codex Cloud · {String(body.environment)} / {String(body.branch)} ·{" "}
+          {Array.isArray(body.order) ? "자동 인계 제출" : "제출 시도"}
         </span>
       </section>
     )

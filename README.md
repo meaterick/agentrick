@@ -62,6 +62,23 @@ Claude Code, Codex(GPT), Antigravity(Gemini), Command Code(DeepSeek) 계정을 �
 
 **Codex 직접 연결**에서는 입력창의 구름 아이콘을 눌러 공식 Codex Cloud 환경에 원격 작업을 제출해 PC를 끈 뒤에도 실행할 수 있습니다. 로컬 CLI를 설치하지 않은 환경에서는 계정 상세 화면의 보조 버튼(**공식 클라우드 선택**)으로 기존 공식 웹 작업 링크를 연결해 요청을 복사·전송할 수도 있습니다.
 
+#### Codex Cloud에서 AI 자동 인계
+
+Codex Cloud의 **한 작업 VM**에서 선택한 공식 CLI가 같은 Git 작업 폴더를 순서대로 사용합니다. Claude Code, Codex, Antigravity, Command Code 중 두 개 이상을 선택할 수 있습니다. 사용량 한도가 확인되면 다음 CLI가 미커밋 변경과 새 파일을 이어받습니다. 실행 오류가 발생하거나 선택한 AI의 한도가 모두 끝나면 작업을 멈추고 변경 파일을 남깁니다.
+
+1. [Codex Cloud 환경](https://learn.chatgpt.com/docs/environments/cloud-environments)에 대상 GitHub 저장소를 연결합니다. 해당 환경에 Node.js 24, Git, 사용할 공식 CLI를 설치합니다. Linux에서 실행 파일 이름은 각각 `claude`, `codex`, `agy`, `cmd`입니다.
+2. 환경 설정에서 다음 스크립트를 실행기가 사용할 위치에 설치합니다. 환경에 필요한 공급자 네트워크를 허용하고, 각 CLI의 공식 로그인과 추가 충전 설정을 확인합니다. 데스크톱 PC의 로그인은 VM으로 전달되지 않습니다. 인증을 유지할 수 있는지 테스트 작업에서 먼저 확인하세요.
+
+   ```sh
+   mkdir -p "$HOME/.local/share/agentrick"
+   curl -fsSL https://raw.githubusercontent.com/meaterick/agentrick/v1.10.0/scripts/cloud-handoff.mjs \
+     -o "$HOME/.local/share/agentrick/cloud-handoff.mjs"
+   ```
+
+3. Agentrick에서 Codex를 직접 연결하고 입력창의 구름 아이콘을 누릅니다. 등록한 환경과 브랜치를 입력하고 **같은 작업 폴더에서 한도 소진 시 다른 AI로 인계**를 켭니다. 순서를 정한 뒤 제출합니다. 준비된 VM에서 접수가 완료되면 PC를 꺼도 되며, 공식 작업 링크에서 실행 결과와 변경 내용을 확인할 수 있습니다.
+
+실행기는 VM에서 로그인한 CLI를 호출합니다. Command Code는 해당 VM 안의 CLI를 사용하므로 Command Code Cloud 세션을 생성하지 않습니다. 한도 소진 후 다른 AI가 작업을 이어갈 때는 원래 요청과 디스크에 남은 변경을 사용합니다. Codex Cloud 작업 자체가 종료되면 실행기도 종료됩니다.
+
 ## 세션
 
 - **Enter**로 전송하고 **Shift + Enter**로 줄을 바꿉니다. **Esc** 또는 중지 버튼으로 실행을 중지합니다. 빈 입력창에서 ↑와 ↓로 이전 요청을 살펴봅니다.

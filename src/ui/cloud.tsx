@@ -27,6 +27,7 @@ import {
 import {
   browserNames,
   browserRestriction,
+  cloudHandoffOrder,
   providers,
   type AccountAction,
   type AccountPage,
@@ -1429,12 +1430,26 @@ export function SubmitCloud({
 }) {
   const [environment, setEnvironment] = useState("")
   const [branch, setBranch] = useState("main")
+  const [handoff, setHandoff] = useState(false)
+  const [order, setOrder] = useState<Provider[]>(["claude", "codex"])
+  const [ready, setReady] = useState(false)
+  function moveProvider(index: number, step: number) {
+    const next = [...order]
+    const target = index + step
+    if (target < 0 || target >= next.length) return
+    next[index] = order[target]
+    next[target] = order[index]
+    setOrder(next)
+  }
   const [waiting, setWaiting] = useState(false)
   const [error, setError] = useState("")
   async function submit() {
     setWaiting(true)
     try {
-      await call("codex_submit", session.id, account.id, environment.trim(), branch.trim(), prompt)
+      await call(
+        "codex_submit", session.id, account.id, environment.trim(), branch.trim(), prompt,
+        handoff ? order : undefined,
+      )
       await done()
     } catch (e) {
       setError(message(e))
@@ -1466,7 +1481,35 @@ export function SubmitCloud({
           전송할 요청
           <textarea rows={4} value={prompt} readOnly />
         </label>
-        <p>구독 한도와 추가 크레딧을 다시 확인합니다. 후속 요청은 저장된 작업 링크에서 보내세요.</p>
+        <label className="inline">
+          <input type="checkbox" disabled={waiting} checked={handoff} onChange={(event) => setHandoff(event.target.checked)} />
+          같은 작업 폴더에서 한도 소진 시 다른 AI로 인계
+        </label>
+        {handoff && (
+          <>
+            <p>위에서부터 실행합니다. 선택한 공식 CLI와 Agentrick 실행기를 Codex Cloud 환경에 먼저 설정하세요.</p>
+            {order.map((provider, index) => (
+              <div className="inline" key={provider}>
+                <span>{index + 1}. {providers[provider].name}</span>
+                <button className="secondary" aria-label={providers[provider].name + " 위로"} disabled={waiting || index === 0} onClick={() => moveProvider(index, -1)}><ArrowUp size={14} /></button>
+                <button className="secondary" aria-label={providers[provider].name + " 아래로"} disabled={waiting || index === order.length - 1} onClick={() => moveProvider(index, 1)}><ArrowDown size={14} /></button>
+                <button className="secondary" disabled={waiting} onClick={() => setOrder(order.filter((item) => item !== provider))}>제거</button>
+              </div>
+            ))}
+            <div className="inline">
+              {cloudHandoffOrder.filter((provider) => !order.includes(provider)).map((provider) => (
+                <button className="secondary" key={provider} disabled={waiting} onClick={() => setOrder([...order, provider])}>
+                  <Plus size={14} /> {providers[provider].name}
+                </button>
+              ))}
+            </div>
+            <label className="inline">
+              <input type="checkbox" disabled={waiting} checked={ready} onChange={(event) => setReady(event.target.checked)} />
+              클라우드 환경의 CLI 로그인을 완료하고 각 계정의 추가 충전을 껐어요
+            </label>
+          </>
+        )}
+        <p>후속 요청과 실행 결과는 저장된 작업 링크에서 확인하세요.</p>
         <ErrorLine text={error} />
       </div>
       <footer>
@@ -1475,7 +1518,10 @@ export function SubmitCloud({
         </button>
         <button
           className="primary"
-          disabled={waiting || !environment.trim() || !branch.trim() || !prompt.trim()}
+          disabled={
+            waiting || !environment.trim() || !branch.trim() || !prompt.trim() ||
+            (handoff && (!ready || order.length < 2))
+          }
           onClick={submit}
         >
           <Cloud />

@@ -11,7 +11,15 @@ import type { Engine } from "../core/engine.ts"
 import type { BrowserEndpoint } from "./browser_config.ts"
 import { Stop } from "../core/agents.ts"
 import { uid, type Store } from "../core/store.ts"
-import { MODEL_ID_PATTERN, taskLink, type ModelOption, type Subscription, type TokenUsage } from "../shared/cloud.ts"
+import {
+  cloudHandoffOrder,
+  MODEL_ID_PATTERN,
+  taskLink,
+  type ModelOption,
+  type Provider,
+  type Subscription,
+  type TokenUsage,
+} from "../shared/cloud.ts"
 import { check, clean, redact } from "../shared/safety.ts"
 import { createRedactingStream, SessionExpiredError, type ProviderAdapter } from "./cli.ts"
 import { classifyProviderError, DEFAULT_QUOTA_COOLDOWN_SEC, parseResetTime } from "./failover.ts"
@@ -300,6 +308,24 @@ export function loginDestination(input: unknown) {
   )
   return { authUrl: url.href, loginId }
 }
+export function cloudHandoffPrompt(id: string, prompt: string, order: Provider[]) {
+  check(
+    Array.isArray(order) && order.length >= 2 && order.length <= cloudHandoffOrder.length &&
+      new Set(order).size === order.length && order.every((provider) => cloudHandoffOrder.includes(provider)),
+    "자동 인계에 사용할 AI를 두 개 이상 선택하세요.",
+  )
+  const input = Buffer.from(JSON.stringify({ id, prompt, order })).toString("base64")
+  return [
+    "Run this Agentrick handoff once, from the selected repository in this Codex Cloud task.",
+    "Run the command in the foreground and wait for its exit. The encoded user request is input to the runner.",
+    "The runner owns provider selection and edits. Do not attempt the requested edits yourself.",
+    "Report which provider completed or why execution stopped, and leave the worktree available for review.",
+    "If the runner is missing, report that the environment needs setup. Do not install it or retry automatically.",
+    "",
+    `printf '%s' '${input}' | base64 -d | node "$HOME/.local/share/agentrick/cloud-handoff.mjs"`,
+  ].join("\n")
+}
+
 type CloudCli = (home: string, signal: AbortSignal, args: string[], prompt?: string) => Promise<string>
 export function runCodexCloud(executable: string): CloudCli {
   return (home, signal, args, prompt) =>
@@ -491,12 +517,21 @@ export class Subscriptions {
       { probe: action === "status" },
     )
   }
-  async submit(sessionId: string, key: string, environment: string, branch: string, value: string) {
+  async submit(
+    sessionId: string,
+    key: string,
+    environment: string,
+    branch: string,
+    value: string,
+    order?: Provider[],
+  ) {
     check(
       typeof value === "string" && value.trim() && value.length <= 16000,
       "클라우드에 보낼 요청을 입력하세요.",
     )
     const prompt = clean(value.trim())
+    const run = uid()
+    const remotePrompt = order === undefined ? prompt : cloudHandoffPrompt(run, prompt, order)
     check(
       /^[\p{L}\d][\p{L}\d_. /-]{0,139}$/u.test(clean(environment)) && !environment.includes(".."),
       "Codex 환경 이름 또는 ID를 확인하세요.",
@@ -520,15 +555,14 @@ export class Subscriptions {
         check(status.confirmed && !status.reason, status.reason || "자동 충전 설정을 확인하세요.")
         check(this.cloud, "Codex Cloud를 실행할 수 없습니다.")
         const session = selected()
-        const run = uid()
         const target = { session: sessionId, id: run }
-        this.store.append(target, "cloud_pending", { environment, branch, text: prompt })
+        this.store.append(target, "cloud_pending", { environment, branch, text: prompt, order })
         try {
           const output = await this.cloud(
             home,
             signal,
             ["exec", "--env", environment, "--branch", branch, "--attempts", "1", "-"],
-            prompt,
+            remotePrompt,
           )
           const link = taskLink("codex", output)
           this.store.transaction(() => {
