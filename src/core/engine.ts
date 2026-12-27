@@ -101,6 +101,7 @@ export class Engine {
   ) => Promise<string>
   shouldAutoResume?: () => boolean
   onAutoResume?: (job: Job) => void
+  onRunComplete?: (job: Job, text: string) => void
   private jobs = new Map<string, Scheduled>()
   private busy = new Set<Promise<void>>()
   private writers = new Set<string>()
@@ -390,6 +391,13 @@ export class Engine {
       this.jobs.delete(job.id)
       this.save(job, "status", job.resumeAt ? { state: job.state, resumeAt: job.resumeAt } : { state: job.state })
       if (job.state === "waiting" && job.resumeAt) this.scheduleResume(job)
+      if (job.state === "complete" && job.type === "chat" && this.onRunComplete) {
+        try {
+          this.onRunComplete(job, String(job.steps.message?.outputs?.text ?? ""))
+        } catch {
+          // Never disrupt engine scheduling from completion listeners.
+        }
+      }
     }
   }
 

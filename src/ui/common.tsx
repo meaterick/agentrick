@@ -148,3 +148,4 @@ export type Panel =
   | "agents"
   | "schedules"
   | "doctor"
+  | "assistant"

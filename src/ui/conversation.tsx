@@ -1,7 +1,9 @@
 import { useLayoutEffect, useRef, useState } from "react"
 import {
   ArrowRightLeft,
+  Bot,
   Box,
+  Calendar,
   Check,
   ChevronRight,
   Copy,
@@ -11,11 +13,17 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Sparkles,
   Square,
   Terminal,
   Wrench,
   X,
 } from "lucide-react"
+import {
+  EXTERNAL_AGENTS,
+  isExternalAgentId,
+  type DelegationItem,
+} from "../shared/assistant.ts"
 import { active, type Action, type Entry, type Run } from "../shared/model.ts"
 import { isProvider, providers, type TokenUsage } from "../shared/cloud.ts"
 import { catalog } from "../shared/profiles.ts"
@@ -178,11 +186,19 @@ function EventLine({
   busy,
   inspect,
   onRewind,
+  delegationMap,
+  onApproveDelegation,
+  onRejectDelegation,
+  onOpenAssistant,
 }: {
   line: Line
   busy: boolean
   inspect: () => void
   onRewind?: (checkpointId: string) => void
+  delegationMap?: Map<string, DelegationItem>
+  onApproveDelegation?: (id: string) => void
+  onRejectDelegation?: (id: string) => void
+  onOpenAssistant?: (tab?: "briefing" | "calendar" | "vault" | "agents") => void
 }) {
   const {
     entry: { kind, body, stamp },
@@ -207,6 +223,122 @@ function EventLine({
     minute: "2-digit",
     hour12: false,
   })
+  if (kind === "assistant_digest") {
+    return (
+      <section className="assistant-digest-card">
+        <header>
+          <span className="assistant-card-lead">
+            <Calendar size={14} />
+            <strong>24시 비서 · 즉시 일정 브리핑</strong>
+            <span className="assistant-pill ok">0토큰 로컬</span>
+          </span>
+          {onOpenAssistant && (
+            <button type="button" className="assistant-link-btn" onClick={() => onOpenAssistant("calendar")}>
+              캘린더 열기
+            </button>
+          )}
+        </header>
+        <div className="assistant-digest-headline">{String(body.headline || "")}</div>
+        <pre>{String(body.summaryText || "")}</pre>
+      </section>
+    )
+  }
+  if (kind === "assistant_triage") {
+    const rawItems = Array.isArray(body.delegations)
+      ? (body.delegations as {
+          id?: string
+          title?: string
+          targetAgent?: string
+          channel?: string
+          approvalLevel?: string
+          status?: string
+          chainAfterAi?: boolean
+        }[])
+      : []
+    const savedFactCount = Number(body.savedFactCount ?? 0)
+    const statusText: Record<string, string> = {
+      pending_approval: "승인 대기",
+      queued: "대기열",
+      in_progress: "진행 중",
+      awaiting_user: "확인 대기",
+      completed: "완료됨",
+      failed: "실패",
+      rejected: "거절됨",
+    }
+    return (
+      <section className="assistant-triage-card">
+        <header>
+          <span className="assistant-card-lead">
+            <Bot size={14} />
+            <strong>24시 비서 · 자동 분류</strong>
+            <span className="assistant-pill">{String(body.summary || "요청 분류 완료")}</span>
+            {savedFactCount > 0 && (
+              <span className="assistant-pill ok">
+                <Sparkles size={11} /> 개인 정리함 +{savedFactCount}
+              </span>
+            )}
+          </span>
+          {onOpenAssistant && (
+            <button type="button" className="assistant-link-btn" onClick={() => onOpenAssistant("briefing")}>
+              24시 비서 열기
+            </button>
+          )}
+        </header>
+        {rawItems.length > 0 && (
+          <div className="assistant-triage-list">
+            {rawItems.map((item, idx) => {
+              const id = String(item.id || idx)
+              const live = item.id ? delegationMap?.get(item.id) : undefined
+              const st = live?.status ?? item.status ?? "pending_approval"
+              const agentId = live?.targetAgent ?? item.targetAgent
+              const agentName = isExternalAgentId(agentId) ? EXTERNAL_AGENTS[agentId].name : undefined
+              const isChain = live?.payload?.chainAfterAi ?? !!item.chainAfterAi
+              return (
+                <div key={id} className="assistant-triage-row">
+                  <div className="assistant-triage-info">
+                    <strong>{live?.title ?? item.title ?? "위임 작업"}</strong>
+                    <div className="assistant-triage-tags">
+                      <span className={"assistant-pill " + st}>{statusText[st] ?? st}</span>
+                      {agentName && <span className="assistant-pill agent">{agentName}</span>}
+                      {isChain && <span className="assistant-pill chain">AI 결과 연계</span>}
+                      {(live?.approvalLevel ?? item.approvalLevel) === "L3_handoff" && (
+                        <span className="assistant-pill warn">L3 공식 앱 확인</span>
+                      )}
+                    </div>
+                    {(live?.resultSummary || live?.dispatchNote) && (
+                      <small>{live.resultSummary || live.dispatchNote}</small>
+                    )}
+                  </div>
+                  {item.id && st === "pending_approval" && (
+                    <div className="assistant-triage-actions">
+                      {onApproveDelegation && (
+                        <button
+                          type="button"
+                          className="primary"
+                          onClick={() => onApproveDelegation(item.id!)}
+                        >
+                          <Check size={12} /> 승인 · 실행
+                        </button>
+                      )}
+                      {onRejectDelegation && (
+                        <button
+                          type="button"
+                          className="secondary"
+                          onClick={() => onRejectDelegation(item.id!)}
+                        >
+                          거절
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </section>
+    )
+  }
   if (kind === "cloud_pending")
     return (
       <section className="draft-line">
@@ -474,11 +606,19 @@ export function ConversationLog({
   busy,
   inspect,
   onRewind,
+  delegationMap,
+  onApproveDelegation,
+  onRejectDelegation,
+  onOpenAssistant,
 }: {
   events: Entry[]
   busy: boolean
   inspect: (id: string) => void
   onRewind?: (checkpointId: string) => void
+  delegationMap?: Map<string, DelegationItem>
+  onApproveDelegation?: (id: string) => void
+  onRejectDelegation?: (id: string) => void
+  onOpenAssistant?: (tab?: "briefing" | "calendar" | "vault" | "agents") => void
 }) {
   const log = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
@@ -501,6 +641,10 @@ export function ConversationLog({
             busy={busy}
             inspect={() => inspect(line.entry.run)}
             onRewind={onRewind}
+            delegationMap={delegationMap}
+            onApproveDelegation={onApproveDelegation}
+            onRejectDelegation={onRejectDelegation}
+            onOpenAssistant={onOpenAssistant}
           />
         ))}
         {busy && (

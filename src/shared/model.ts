@@ -1,3 +1,4 @@
+import type { AssistantOperations } from "./assistant.ts"
 import type { CloudOperations, FailoverConfig, Provider, TokenUsage, WebAccount } from "./cloud.ts"
 import type { AttachmentRef, FeatureOperations } from "./features.ts"
 
@@ -170,7 +171,11 @@ export interface Operations {
   control: (id: string, action: Action, node?: string) => string
 }
 export type Update = { version: string; available?: string; installed: boolean }
-export interface DesktopOperations extends Operations, CloudOperations, FeatureOperations {
+export interface DesktopOperations
+  extends Operations,
+    CloudOperations,
+    FeatureOperations,
+    AssistantOperations {
   choose_folder: () => Resource | null
   show_folder: (id: string) => void
   open_data_folder: () => void

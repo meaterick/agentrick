@@ -748,6 +748,42 @@ export function SecurityRemoteTab({
                 </button>
               </div>
             ))}
+            {remoteState.mcpUrl && (
+              <>
+                <strong style={{ marginTop: 6 }}>역방향 MCP 허브 (OpenAI dots · Claude Duet · Grok Bot · Copilot 연동)</strong>
+                <div className="cap-link-row">
+                  <code>{remoteState.mcpUrl}</code>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(remoteState.mcpUrl!)
+                      onNotice("역방향 MCP 허브 주소를 복사했습니다.")
+                    }}
+                  >
+                    <Copy size={13} /> 복사
+                  </button>
+                </div>
+              </>
+            )}
+            {remoteState.openaiBaseUrl && (
+              <>
+                <strong style={{ marginTop: 6 }}>로컬 BYOK OpenAI 호환 프록시 (OpenClaw · Twinly 두뇌 공급)</strong>
+                <div className="cap-link-row">
+                  <code>{remoteState.openaiBaseUrl}</code>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(remoteState.openaiBaseUrl!)
+                      onNotice("BYOK 프록시 주소(/v1)를 복사했습니다.")
+                    }}
+                  >
+                    <Copy size={13} /> 복사
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         )}
       </div>

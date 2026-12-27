@@ -27,6 +27,12 @@ import type {
   MemoryItem,
   ScheduleTask,
 } from "../shared/features.ts"
+import type {
+  AssistantConfig,
+  CalendarEvent,
+  DelegationItem,
+  PersonalFact,
+} from "../shared/assistant.ts"
 type Records = {
   accounts: WebAccount
   approvals: { id: string; identity: string }
@@ -37,6 +43,10 @@ type Records = {
   hooks: HookConfig
   memories: MemoryItem
   schedules: ScheduleTask
+  delegations: DelegationItem
+  calendar: CalendarEvent
+  vault: PersonalFact
+  assistant_config: { id: "default" } & AssistantConfig
   sessions: Session
   resources: Folder
   workflows: Workflow

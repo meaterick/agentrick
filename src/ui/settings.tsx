@@ -148,6 +148,7 @@ const titles: Record<Panel, string> = {
   agents: "병렬 에이전트 뷰",
   schedules: "예약 작업",
   doctor: "자가 진단 · 통계",
+  assistant: "24시 개인 비서",
 }
 
 interface SettingsProps {

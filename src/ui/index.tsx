@@ -14,6 +14,7 @@ import {
   ArrowRight,
   ArrowRightLeft,
   ArrowUp,
+  Bot,
   CalendarClock,
   ChevronDown,
   ChevronRight,
@@ -49,6 +50,7 @@ import {
   X,
   Zap,
 } from "lucide-react"
+import type { AssistantOverview } from "../shared/assistant.ts"
 import {
   active,
   type Action,
@@ -80,6 +82,7 @@ import {
   PlusMenuPopover,
   displayModelLabel,
 } from "./composer.tsx"
+import { AssistantHubModal, type AssistantTab } from "./assistant.tsx"
 import { AgentViewModal, DoctorUsageModal, SchedulesModal } from "./panels.tsx"
 import { Settings } from "./settings.tsx"
 import { ConversationLog, RunHistory } from "./conversation.tsx"
@@ -156,6 +159,8 @@ function App() {
   const [conversation, setConversation] = useState<Conversation>()
   const [panel, setPanel] = useState<Panel>()
   const [accountsTab, setAccountsTab] = useState<"auto">()
+  const [assistantTab, setAssistantTab] = useState<AssistantTab>("briefing")
+  const [assistantOverview, setAssistantOverview] = useState<AssistantOverview>()
   const [version, setVersion] = useState("")
   const [editor, setEditor] = useState(false)
   const [dark, setDark] = useState(() => localStorage.getItem("terminal-theme") !== "light")
@@ -246,6 +251,11 @@ function App() {
     setAccountsTab(tab)
     setPanel("accounts")
   }, [])
+  const openAssistant = useCallback((tab: AssistantTab = "briefing") => {
+    setOpenMenu(null)
+    setAssistantTab(tab)
+    setPanel("assistant")
+  }, [])
   const refresh = useCallback(async () => {
     const next = await call("overview")
     setOverview(next)
@@ -253,6 +263,9 @@ function App() {
     if (!next.remote) {
       void call("pool_status", false)
         .then(setPool)
+        .catch(() => {})
+      void call("assistant_overview")
+        .then(setAssistantOverview)
         .catch(() => {})
     }
   }, [])
@@ -532,6 +545,11 @@ function App() {
     const justFinished = prevBusyRef.current && !busy
     prevBusyRef.current = busy
     if (!justFinished || !sessionId || !loaded || confirmWrite) return
+    if (!overview?.remote) {
+      void call("assistant_overview")
+        .then(setAssistantOverview)
+        .catch(() => {})
+    }
     const pending = queueBySession[sessionId]
     if (!pending?.length) return
     const lastRun = runs[0]
@@ -543,7 +561,7 @@ function App() {
     const [nextItem, ...rest] = pending
     setQueueBySession((old) => ({ ...old, [sessionId]: rest }))
     sendPayload(sessionId, nextItem.text, nextItem.attachments)
-  }, [busy, sessionId, loaded, confirmWrite, queueBySession, runs, sendPayload])
+  }, [busy, sessionId, loaded, confirmWrite, queueBySession, runs, sendPayload, overview?.remote])
 
   const attachImageFiles = useCallback(
     (fileList: File[] | FileList) => {
@@ -658,6 +676,22 @@ function App() {
     })
   }
 
+  const handleApproveDelegation = (id: string) => {
+    void attempt(async () => {
+      const updated = await call("assistant_delegation_approve", id)
+      setAssistantOverview(await call("assistant_overview"))
+      showToast(updated.resultSummary || updated.dispatchNote || `"${updated.title}" 작업을 승인·실행했습니다.`)
+    })
+  }
+
+  const handleRejectDelegation = (id: string) => {
+    void attempt(async () => {
+      await call("assistant_delegation_reject", id)
+      setAssistantOverview(await call("assistant_overview"))
+      showToast("위임 작업을 거절했습니다.")
+    })
+  }
+
   function prepareBrowser(draft = "") {
     if (!overview || !inAppAi || overview.remote) {
       showToast("데스크톱에서 AI를 직접 연결하거나 자동 전환을 선택하세요.")
@@ -671,6 +705,10 @@ function App() {
   }
 
   const baseCommands: Record<string, [string, () => void]> = {
+    "/briefing": ["24시 비서 · 오늘 브리핑 · 승인함 열기", () => openAssistant("briefing")],
+    "/inbox": ["24시 비서 · 16종 AI 위임 승인함", () => openAssistant("briefing")],
+    "/calendar": ["24시 비서 · 내장 캘린더 · 알림 · .ics", () => openAssistant("calendar")],
+    "/vault": ["24시 비서 · 로컬 개인 정리함 (선호·연락처·요약)", () => openAssistant("vault")],
     "/browser": ["AI 브라우저 검사 · 주소와 요청 입력", () => prepareBrowser()],
     "/login": ["계정 연결", () => openAccounts()],
     "/auto": ["통합 자동 전환 및 4대 AI 원클릭 허브", () => openAccounts("auto")],
@@ -1026,6 +1064,8 @@ function App() {
         : "오프라인"
 
   const canShowModelButton = !web && (inAppAi || overview.accounts.length > 0)
+  const pendingApprovalsCount = assistantOverview?.briefing.pendingApprovals.length ?? 0
+  const delegationMap = new Map(assistantOverview?.delegations.map((d) => [d.id, d]))
 
   return (
     <div
@@ -1104,6 +1144,17 @@ function App() {
           )}
         </div>
         <div className="bar-actions">
+          {!editor && !overview.remote && (
+            <button
+              className={panel === "assistant" ? "selected" : ""}
+              title="24시 개인 비서 · 브리핑 · 승인함 · 캘린더 · 16종 AI 연동"
+              onClick={() => openAssistant("briefing")}
+            >
+              <Bot size={15} />
+              <span>24시 비서</span>
+              {pendingApprovalsCount > 0 && <span className="bar-badge">{pendingApprovalsCount}</span>}
+            </button>
+          )}
           {!editor && (
             <button
               className={panel === "agents" ? "selected" : ""}
@@ -1327,6 +1378,10 @@ function App() {
                 busy={busy}
                 inspect={inspect}
                 onRewind={handleRewind}
+                delegationMap={delegationMap}
+                onApproveDelegation={handleApproveDelegation}
+                onRejectDelegation={handleRejectDelegation}
+                onOpenAssistant={(tab) => openAssistant(tab ?? "briefing")}
               />
             )}
             <div className={empty ? "welcome" : "composer-zone"}>
@@ -1965,6 +2020,13 @@ function App() {
             setPanel(undefined)
           }}
           refresh={refresh}
+        />
+      ) : panel === "assistant" ? (
+        <AssistantHubModal
+          sessionId={session.id}
+          initialTab={assistantTab}
+          onRefreshApp={refresh}
+          close={() => setPanel(undefined)}
         />
       ) : panel === "agents" ? (
         <AgentViewModal

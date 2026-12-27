@@ -163,6 +163,8 @@ export interface RemoteServerState {
   port: number
   url?: string
   lanUrls?: string[]
+  mcpUrl?: string
+  openaiBaseUrl?: string
   token?: string
   startedAt?: number
   error?: string

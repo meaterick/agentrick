@@ -67,6 +67,7 @@ import {
 
 import { sessionImagePath, type FeatureManager } from "./features.ts"
 import { sendWebhookNotification } from "./remote_server.ts"
+import type { AssistantManager } from "./assistant.ts"
 
 const DIRECT_PROVIDERS = new Set<Provider>(["codex", "claude", "gemini", "command"])
 const INSTALLABLE_PROVIDERS = new Set<InstallableProvider>(["claude", "gemini", "command"])
@@ -94,6 +95,7 @@ export class ProviderRouter {
   private codex: Subscriptions
   private adapters: Partial<Record<Provider, ProviderAdapter>>
   private features?: FeatureManager
+  private assistant?: AssistantManager
   private active = new Map<string, AbortController>()
   private installing = new Map<InstallableProvider, AbortController>()
   private modelCache = new Map<string, { at: number; items: ModelOption[] }>()
@@ -129,6 +131,10 @@ export class ProviderRouter {
 
   attachFeatures(features: FeatureManager) {
     this.features = features
+  }
+
+  attachAssistant(assistant: AssistantManager) {
+    this.assistant = assistant
   }
 
   private notify(title: string, body: string) {
@@ -811,7 +817,12 @@ export class ProviderRouter {
         ? `\n\n[첨부 이미지 — 직접 읽고 참고하세요]\n${images.map((a) => `- ${a.name}: ${a.path}`).join("\n")}`
         : ""
     const promptWithAttachments = requestText + attachmentNote
-    const memoryContext = this.features ? this.features.formatMemoriesContext(folder?.id) : ""
+    const memoryContext = [
+      this.features ? this.features.formatMemoriesContext(folder?.id) : "",
+      config.autoMemory !== false && this.assistant ? this.assistant.formatVaultContext() : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n")
     const compactedPrefix = sessionRecord?.compactedSummary
       ? `<compacted_history>\n${sessionRecord.compactedSummary}\n</compacted_history>\n\n`
       : ""

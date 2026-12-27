@@ -26,7 +26,18 @@ import { checkLatest, download, type Release } from "./updates.ts"
 import { FeatureManager } from "./features.ts"
 import { SchedulerManager } from "./scheduler.ts"
 import { RemoteServerManager, sendWebhookNotification } from "./remote_server.ts"
-import type { DoctorCheck, HookConfig, ScheduleTask, WebhookConfig } from "../shared/features.ts"
+import { AssistantManager } from "./assistant.ts"
+import type {
+  ApprovalLevel,
+  AssistantConfig,
+  CalendarEvent,
+  DelegationChannel,
+  DelegationPayload,
+  ExternalAgentId,
+  IntentCategory,
+  PersonalFactCategory,
+} from "../shared/assistant.ts"
+import type { AttachmentRef, DoctorCheck, HookConfig, ScheduleTask, WebhookConfig } from "../shared/features.ts"
 
 const { values } = parseArgs({
   args: process.argv.slice(1),
@@ -48,6 +59,7 @@ let router: ProviderRouter
 let features: FeatureManager
 let scheduler: SchedulerManager
 let remoteServer: RemoteServerManager
+let assistant: AssistantManager
 let update: Release | undefined
 let installing = false
 let exiting = false
@@ -333,6 +345,95 @@ async function request(local: Runtime, method: string, args: unknown[]) {
         "Agentrick · 연결 테스트",
         "메신저 알림 Webhook이 정상적으로 연결되었습니다.",
       )
+    case "send": {
+      const sessionId = String(args[0])
+      const prompt = String(args[1])
+      const attachments = Array.isArray(args[2]) ? (args[2] as AttachmentRef[]) : undefined
+      const runId = local.send(sessionId, prompt, attachments)
+      await assistant.triagePrompt(sessionId, prompt, runId).catch(() => {})
+      return runId
+    }
+    case "assistant_overview":
+      return assistant.overview()
+    case "assistant_config_save":
+      return assistant.saveConfig(args[0] as Partial<AssistantConfig>)
+    case "assistant_triage_preview":
+      return assistant.previewTriage(String(args[0] ?? ""))
+    case "assistant_delegation_create":
+      return assistant.createDelegation(
+        args[0] as {
+          title: string
+          instruction: string
+          category: IntentCategory
+          targetAgent?: ExternalAgentId
+          channel?: DelegationChannel
+          approvalLevel?: ApprovalLevel
+          payload?: DelegationPayload
+          sessionId?: string
+        },
+      )
+    case "assistant_delegation_approve":
+      return assistant.approveDelegation(String(args[0]))
+    case "assistant_delegation_reject":
+      return assistant.rejectDelegation(
+        String(args[0]),
+        typeof args[1] === "string" ? args[1] : undefined,
+      )
+    case "assistant_delegation_complete":
+      return assistant.completeDelegation(String(args[0]), String(args[1] ?? ""))
+    case "assistant_delegation_delete":
+      return assistant.deleteDelegation(String(args[0]))
+    case "assistant_calendar_list":
+      return assistant.listEvents()
+    case "assistant_calendar_save":
+      return assistant.saveEvent(
+        args[0] as {
+          id?: string
+          title: string
+          startAt?: number
+          naturalText?: string
+          location?: string
+          notes?: string
+          reminderMinutes?: number
+          status?: CalendarEvent["status"]
+        },
+      )
+    case "assistant_calendar_delete":
+      return assistant.deleteEvent(String(args[0]))
+    case "assistant_calendar_export_ics":
+      return assistant.exportEventIcs(typeof args[0] === "string" ? args[0] : undefined)
+    case "assistant_vault_list":
+      return assistant.listFacts()
+    case "assistant_vault_save":
+      return assistant.saveFact(
+        args[0] as {
+          id?: string
+          category: PersonalFactCategory
+          key: string
+          value: string
+          pinned?: boolean
+        },
+      )
+    case "assistant_vault_delete":
+      return assistant.deleteFact(String(args[0]))
+    case "assistant_briefing_ai":
+      return assistant.generateAiBriefing(String(args[0]))
+    case "assistant_briefing_schedule":
+      return assistant.enableDailyBriefingSchedule(Number(args[0]), Number(args[1]))
+    case "assistant_openclaw_test":
+      return assistant.testOpenClaw(
+        String(args[0] ?? ""),
+        typeof args[1] === "string" ? args[1] : undefined,
+      )
+    case "assistant_open_agent": {
+      const agentId = String(args[0] ?? "")
+      const { EXTERNAL_AGENTS, isExternalAgentId } = await import("../shared/assistant.ts")
+      check(isExternalAgentId(agentId), "지원하지 않는 외부 AI 서비스입니다.")
+      const targetUrl = EXTERNAL_AGENTS[agentId].officialUrl
+      check(new URL(targetUrl).protocol === "https:", "안전한 HTTPS 주소만 열 수 있습니다.")
+      await shell.openExternal(targetUrl)
+      return true
+    }
     case "version":
       return app.getVersion()
     case "check_update": {
@@ -446,10 +547,29 @@ async function openWindow() {
     }
   })
   scheduler.start()
-  remoteServer = new RemoteServerManager(runtime)
+  assistant = new AssistantManager(runtime, {
+    onNotify: notifyDesktop,
+    copy: (text) => clipboard.writeText(text),
+    openExternal: async (url) => {
+      const parsed = new URL(url)
+      check(parsed.protocol === "https:" || parsed.protocol === "mailto:", "안전한 HTTPS 또는 mailto 주소만 열 수 있습니다.")
+      await shell.openExternal(url)
+    },
+    openPath: async (filePath) => {
+      await shell.openPath(filePath)
+    },
+    scheduler,
+  })
+  router.attachAssistant(assistant)
+  assistant.start()
+  remoteServer = new RemoteServerManager(runtime, assistant)
   runtime.engine.direct = router.direct
   runtime.engine.onAutoResume = () => {
     notifyDesktop("Agentrick · 작업 자동 재개", "한도 갱신 시각이 되어 대기 중이던 AI 작업을 자동으로 재개했습니다.")
+  }
+  runtime.engine.onRunComplete = (job, text) => {
+    if (job.session.startsWith("byok-")) return
+    void assistant.onAiTurnComplete(job.session, job.id, job.prompt ?? "", text).catch(() => {})
   }
   runtime.engine.syncAutoResume()
   cloud = new CloudProfiles(runtime, {
@@ -548,6 +668,7 @@ else {
     if (!runtime || exiting) return
     event.preventDefault()
     exiting = true
+    assistant?.close()
     scheduler?.close()
     remoteServer?.close()
     router?.close()
