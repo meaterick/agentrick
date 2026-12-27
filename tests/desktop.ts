@@ -377,6 +377,7 @@ try {
 
     // Verify Single-Input 24/7 Assistant Auto-Triage + Inline Smart 2-Step Approval + 4-Tab Hub Modal
     await page.locator(".create").click()
+    await page.locator(".terminal-mark").waitFor()
     await prompt.fill("내일 오후 3시 강남역 팀 미팅 일정 잡아주고, 앞으로 답변은 핵심 3줄로 정리해줘")
     await prompt.press("Enter")
     const triageCard = page.locator(".assistant-triage-card").first()

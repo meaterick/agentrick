@@ -27,15 +27,17 @@ import { FeatureManager } from "./features.ts"
 import { SchedulerManager } from "./scheduler.ts"
 import { RemoteServerManager, sendWebhookNotification } from "./remote_server.ts"
 import { AssistantManager } from "./assistant.ts"
-import type {
-  ApprovalLevel,
-  AssistantConfig,
-  CalendarEvent,
-  DelegationChannel,
-  DelegationPayload,
-  ExternalAgentId,
-  IntentCategory,
-  PersonalFactCategory,
+import {
+  EXTERNAL_AGENTS,
+  isExternalAgentId,
+  type ApprovalLevel,
+  type AssistantConfig,
+  type CalendarEvent,
+  type DelegationChannel,
+  type DelegationPayload,
+  type ExternalAgentId,
+  type IntentCategory,
+  type PersonalFactCategory,
 } from "../shared/assistant.ts"
 import type { AttachmentRef, DoctorCheck, HookConfig, ScheduleTask, WebhookConfig } from "../shared/features.ts"
 
@@ -427,7 +429,6 @@ async function request(local: Runtime, method: string, args: unknown[]) {
       )
     case "assistant_open_agent": {
       const agentId = String(args[0] ?? "")
-      const { EXTERNAL_AGENTS, isExternalAgentId } = await import("../shared/assistant.ts")
       check(isExternalAgentId(agentId), "지원하지 않는 외부 AI 서비스입니다.")
       const targetUrl = EXTERNAL_AGENTS[agentId].officialUrl
       check(new URL(targetUrl).protocol === "https:", "안전한 HTTPS 주소만 열 수 있습니다.")
