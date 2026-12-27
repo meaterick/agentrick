@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url"
 const commands = {
   claude: ["claude", "-p", "--permission-mode", "acceptEdits", "--output-format", "stream-json", "--verbose"],
   codex: ["codex", "--ask-for-approval", "never", "exec", "--json", "--sandbox", "workspace-write", "-"],
-  gemini: ["agy", "-p", "--mode", "accept-edits", "--output-format", "stream-json"],
+  gemini: ["agy", "--mode", "accept-edits", "--input-format", "stream-json", "--output-format", "stream-json"],
   command: ["cmd", "-p", "--accept-edits", "--output-format", "json"],
 }
 
@@ -93,15 +93,23 @@ function runCli(provider, prompt, cwd, signal) {
   })
   return new Promise((resolve) => {
     child.once("close", (code, stopped) => {
-      if (signal.aborted || stopped) return resolve("interrupted")
+      if (signal.aborted || stopped || code === 130) return resolve("interrupted")
       if (startError === "ENOENT") return resolve("cli_missing")
       if (startError) return resolve("execution_error")
       if (code === 0 && state.completed && !state.failed && !state.rejected) return resolve("completed")
+      if (provider === "command") {
+        if (code === 3) return resolve("authentication_required")
+        if (code === 4) return resolve("permission_denied")
+        if (code === 5 || code === 10) return resolve("quota")
+      }
       if (state.rejected || allowanceError.test(state.diagnostic) ||
           (code !== 0 && allowanceError.test(stderr))) return resolve("quota")
       return resolve("execution_error")
     })
-    child.stdin.end(prompt)
+    const input = provider === "gemini"
+      ? JSON.stringify({ event: "user", message: { content: prompt } }) + "\n"
+      : prompt
+    child.stdin.end(input)
   })
 }
 

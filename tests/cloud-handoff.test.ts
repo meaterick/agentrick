@@ -77,7 +77,8 @@ exit 1
     stub("codex", `echo '{"type":"turn.failed","error":{"message":"Usage limit reached"}}'
 exit 1
 `)
-    stub("agy", `echo '{"event":"result","result":{"status":"ERROR","error":"Quota exhausted"}}'
+    stub("agy", `cat > gemini-prompt.json
+echo '{"event":"result","result":{"status":"ERROR","error":"Quota exhausted"}}'
 exit 1
 `)
     stub("cmd", `echo '{"type":"result","subtype":"success"}'
@@ -86,9 +87,10 @@ exit 1
     assert.equal(allProviders.status, 0, allProviders.stdout + allProviders.stderr)
     assert.match(allProviders.stdout, /claude: quota[\s\S]+codex: quota[\s\S]+gemini: quota[\s\S]+command: completed/)
 
-    stub("cmd", `echo '{"type":"result","subtype":"error","error":"insufficient credits"}'
-exit 1
-`)
+    const geminiPrompt = JSON.parse(readFileSync(path.join(cwd, "gemini-prompt.json"), "utf8"))
+    assert.equal(geminiPrompt.event, "user")
+    assert.match(geminiPrompt.message.content, /claude, codex/)
+    stub("cmd", "exit 10")
     const allLimited = run(request())
     assert.equal(allLimited.status, 2, allLimited.stdout + allLimited.stderr)
     assert.match(allLimited.stdout, /All selected providers reached their usage limits/)
