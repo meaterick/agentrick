@@ -134,6 +134,7 @@ async function request(local: Runtime, method: string, args: unknown[]) {
         String(args[2]),
         String(args[3]),
         args[4] as string,
+        args[5] as Provider[] | undefined,
       )
     case "codex_status":
       return subscriptions.status(String(args[0]), String(args[1]))
